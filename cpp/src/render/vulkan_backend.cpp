@@ -1,0 +1,1471 @@
+#include "matcad/vulkan_backend.hpp"
+
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace matcad {
+
+namespace {
+
+void vk_check(VkResult res, const char* what) {
+    if (res != VK_SUCCESS) {
+        throw std::runtime_error(std::string("Vulkan error in ") + what + " (VkResult=" + std::to_string(res) + ")");
+    }
+}
+
+std::vector<uint32_t> load_spv(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw std::runtime_error("Failed to open SPIR-V shader: " + path.string());
+    }
+    auto size = f.tellg();
+    if (size <= 0 || (size % 4) != 0) {
+        throw std::runtime_error("Invalid SPIR-V shader size: " + path.string());
+    }
+    std::vector<uint32_t> words(static_cast<size_t>(size) / 4);
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(words.data()), size);
+    return words;
+}
+
+struct AllocatedBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    void* mapped = nullptr;
+
+    void destroy(VkDevice dev) {
+        if (mapped && memory != VK_NULL_HANDLE) {
+            vkUnmapMemory(dev, memory);
+            mapped = nullptr;
+        }
+        if (buffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(dev, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+        }
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(dev, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+        }
+        size = 0;
+    }
+};
+
+struct AllocatedImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+
+    void destroy(VkDevice dev) {
+        if (view != VK_NULL_HANDLE) {
+            vkDestroyImageView(dev, view, nullptr);
+            view = VK_NULL_HANDLE;
+        }
+        if (image != VK_NULL_HANDLE) {
+            vkDestroyImage(dev, image, nullptr);
+            image = VK_NULL_HANDLE;
+        }
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(dev, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+        }
+    }
+};
+
+struct GpuMesh {
+    RenderMeshData cpu_cache;
+    std::vector<GpuVertex> cpu_vertices;
+    AllocatedBuffer vertex_buf;
+    AllocatedBuffer index_buf;
+    AllocatedBuffer wire_buf;
+    uint32_t index_count = 0;
+    uint32_t wire_vertex_count = 0;
+    uint64_t synced_generation = 0;
+
+    void destroy(VkDevice dev) {
+        vertex_buf.destroy(dev);
+        index_buf.destroy(dev);
+        wire_buf.destroy(dev);
+    }
+};
+
+} // namespace
+
+struct VulkanBackend::Impl {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    std::filesystem::path shader_dir;
+    BackendInfo backend_info{};
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_device = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    uint32_t queue_family = 0;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+    VkFence render_fence = VK_NULL_HANDLE;
+
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout frame_dsl = VK_NULL_HANDLE;
+    VkDescriptorSet frame_ds = VK_NULL_HANDLE;
+    VkDescriptorSetLayout tonemap_dsl = VK_NULL_HANDLE;
+    VkDescriptorSet tonemap_ds = VK_NULL_HANDLE;
+
+    VkSampler hdr_sampler = VK_NULL_HANDLE;
+    AllocatedBuffer frame_ubo;
+
+    VkRenderPass hdr_render_pass = VK_NULL_HANDLE;
+    VkRenderPass tonemap_render_pass = VK_NULL_HANDLE;
+
+    AllocatedImage hdr_color;
+    AllocatedImage depth_image;
+    AllocatedImage ldr_color;
+    VkFramebuffer hdr_fb = VK_NULL_HANDLE;
+    VkFramebuffer tonemap_fb = VK_NULL_HANDLE;
+    AllocatedBuffer readback_buf;
+
+    VkPipelineLayout scene_pipe_layout = VK_NULL_HANDLE;
+    VkPipelineLayout tonemap_pipe_layout = VK_NULL_HANDLE;
+
+    VkPipeline depth_prepass_pipe = VK_NULL_HANDLE;
+    VkPipeline pbr_pipe = VK_NULL_HANDLE;
+    VkPipeline wireframe_pipe = VK_NULL_HANDLE;
+    VkPipeline grid_pipe = VK_NULL_HANDLE;
+    VkPipeline overlay_tri_pipe = VK_NULL_HANDLE;
+    VkPipeline overlay_line_pipe = VK_NULL_HANDLE;
+    VkPipeline tonemap_pipe = VK_NULL_HANDLE;
+
+    std::unordered_map<MeshId, GpuMesh> gpu_meshes;
+    AllocatedBuffer instance_buf;
+    AllocatedBuffer overlay_tri_buf;
+    uint32_t overlay_tri_count = 0;
+    AllocatedBuffer overlay_line_buf;
+    uint32_t overlay_line_count = 0;
+
+    uint32_t pending_full_uploads = 0;
+    uint32_t pending_partial_uploads = 0;
+    uint32_t pending_dirty_chunks = 0;
+    uint64_t pending_dirty_bytes = 0;
+
+    Impl(uint32_t w, uint32_t h, const std::filesystem::path& sdir)
+        : width(std::max(w, 1u)), height(std::max(h, 1u)), shader_dir(sdir) {
+        init_vulkan();
+        create_render_passes();
+        create_descriptors_and_layouts();
+        create_pipelines();
+        create_targets(width, height);
+    }
+
+    ~Impl() {
+        if (device != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(device);
+            clear_scene_cache();
+            instance_buf.destroy(device);
+            overlay_tri_buf.destroy(device);
+            overlay_line_buf.destroy(device);
+            destroy_targets();
+            frame_ubo.destroy(device);
+
+            auto destroy_pipe = [&](VkPipeline& p) {
+                if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device, p, nullptr); p = VK_NULL_HANDLE; }
+            };
+            destroy_pipe(depth_prepass_pipe);
+            destroy_pipe(pbr_pipe);
+            destroy_pipe(wireframe_pipe);
+            destroy_pipe(grid_pipe);
+            destroy_pipe(overlay_tri_pipe);
+            destroy_pipe(overlay_line_pipe);
+            destroy_pipe(tonemap_pipe);
+
+            if (scene_pipe_layout) vkDestroyPipelineLayout(device, scene_pipe_layout, nullptr);
+            if (tonemap_pipe_layout) vkDestroyPipelineLayout(device, tonemap_pipe_layout, nullptr);
+            if (hdr_render_pass) vkDestroyRenderPass(device, hdr_render_pass, nullptr);
+            if (tonemap_render_pass) vkDestroyRenderPass(device, tonemap_render_pass, nullptr);
+            if (hdr_sampler) vkDestroySampler(device, hdr_sampler, nullptr);
+            if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
+            if (frame_dsl) vkDestroyDescriptorSetLayout(device, frame_dsl, nullptr);
+            if (tonemap_dsl) vkDestroyDescriptorSetLayout(device, tonemap_dsl, nullptr);
+            if (render_fence) vkDestroyFence(device, render_fence, nullptr);
+            if (cmd_pool) vkDestroyCommandPool(device, cmd_pool, nullptr);
+            vkDestroyDevice(device, nullptr);
+        }
+        if (instance != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance, nullptr);
+        }
+    }
+
+    uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) const {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((type_filter & (1u << i)) &&
+                (mem_props.memoryTypes[i].propertyFlags & props) == props) {
+                return i;
+            }
+        }
+        throw std::runtime_error("Failed to find suitable Vulkan memory type");
+    }
+
+    AllocatedBuffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                                  VkMemoryPropertyFlags props, bool map_persistently) {
+        AllocatedBuffer out;
+        out.size = std::max<VkDeviceSize>(size, 64);
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = out.size;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        vk_check(vkCreateBuffer(device, &bci, nullptr, &out.buffer), "vkCreateBuffer");
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device, out.buffer, &req);
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, props);
+        vk_check(vkAllocateMemory(device, &mai, nullptr, &out.memory), "vkAllocateMemory(buffer)");
+        vk_check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
+
+        if (map_persistently) {
+            vk_check(vkMapMemory(device, out.memory, 0, out.size, 0, &out.mapped), "vkMapMemory");
+        }
+        return out;
+    }
+
+    AllocatedImage create_image(uint32_t w, uint32_t h, VkFormat fmt,
+                                VkImageUsageFlags usage, VkImageAspectFlags aspect) {
+        AllocatedImage out;
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = usage;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vk_check(vkCreateImage(device, &ici, nullptr, &out.image), "vkCreateImage");
+
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device, out.image, &req);
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk_check(vkAllocateMemory(device, &mai, nullptr, &out.memory), "vkAllocateMemory(image)");
+        vk_check(vkBindImageMemory(device, out.image, out.memory, 0), "vkBindImageMemory");
+
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = out.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {aspect, 0, 1, 0, 1};
+        vk_check(vkCreateImageView(device, &vci, nullptr, &out.view), "vkCreateImageView");
+        return out;
+    }
+
+    VkShaderModule create_shader(const std::string& filename) {
+        auto code = load_spv(shader_dir / filename);
+        VkShaderModuleCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = code.size() * sizeof(uint32_t);
+        ci.pCode = code.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        vk_check(vkCreateShaderModule(device, &ci, nullptr, &mod), filename.c_str());
+        return mod;
+    }
+
+    void init_vulkan() {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.pApplicationName = "MatCAD";
+        app.applicationVersion = VK_MAKE_VERSION(0, 2, 0);
+        app.pEngineName = "MatCAD-RHI";
+        app.engineVersion = VK_MAKE_VERSION(0, 2, 0);
+        app.apiVersion = VK_API_VERSION_1_2;
+
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        vk_check(vkCreateInstance(&ici, nullptr, &instance), "vkCreateInstance");
+
+        uint32_t count = 0;
+        vk_check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "vkEnumeratePhysicalDevices(count)");
+        if (count == 0) {
+            throw std::runtime_error("No Vulkan physical devices found");
+        }
+        std::vector<VkPhysicalDevice> devs(count);
+        vk_check(vkEnumeratePhysicalDevices(instance, &count, devs.data()), "vkEnumeratePhysicalDevices");
+
+        // Prefer discrete GPU > integrated GPU > virtual/software (Lavapipe).
+        auto rank_device = [](VkPhysicalDeviceType t) -> int {
+            switch (t) {
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 4;
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU: return 1;
+                default: return 0;
+            }
+        };
+
+        int best_rank = -1;
+        VkPhysicalDeviceProperties best_props{};
+        for (VkPhysicalDevice d : devs) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(d, &props);
+            uint32_t qcount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(d, &qcount, nullptr);
+            std::vector<VkQueueFamilyProperties> qprops(qcount);
+            vkGetPhysicalDeviceQueueFamilyProperties(d, &qcount, qprops.data());
+
+            for (uint32_t qi = 0; qi < qcount; ++qi) {
+                if (qprops[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                    int r = rank_device(props.deviceType);
+                    if (r > best_rank) {
+                        best_rank = r;
+                        phys_device = d;
+                        queue_family = qi;
+                        best_props = props;
+                    }
+                    break;
+                }
+            }
+        }
+        if (phys_device == VK_NULL_HANDLE) {
+            throw std::runtime_error("No Vulkan graphics queue family available");
+        }
+
+        vkGetPhysicalDeviceMemoryProperties(phys_device, &mem_props);
+
+        uint32_t v_major = VK_API_VERSION_MAJOR(best_props.apiVersion);
+        uint32_t v_minor = VK_API_VERSION_MINOR(best_props.apiVersion);
+        uint32_t v_patch = VK_API_VERSION_PATCH(best_props.apiVersion);
+        backend_info.backend = GraphicsBackend::Vulkan;
+        backend_info.backend_name = "Vulkan";
+        backend_info.adapter_name = best_props.deviceName;
+        backend_info.api_version = std::to_string(v_major) + "." + std::to_string(v_minor) + "." + std::to_string(v_patch);
+        backend_info.is_software = (best_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = queue_family;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        vk_check(vkCreateDevice(phys_device, &dci, nullptr, &device), "vkCreateDevice");
+
+        vkGetDeviceQueue(device, queue_family, 0, &queue);
+
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = queue_family;
+        vk_check(vkCreateCommandPool(device, &cpci, nullptr, &cmd_pool), "vkCreateCommandPool");
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        vk_check(vkAllocateCommandBuffers(device, &cbai, &cmd_buf), "vkAllocateCommandBuffers");
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        vk_check(vkCreateFence(device, &fci, nullptr, &render_fence), "vkCreateFence");
+    }
+
+    void create_render_passes() {
+        // Pass 1: HDR color (R16G16B16A16_SFLOAT) + Depth (D32_SFLOAT)
+        VkAttachmentDescription hdr_atts[2]{};
+        hdr_atts[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        hdr_atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        hdr_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        hdr_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        hdr_atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        hdr_atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        hdr_atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        hdr_atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        hdr_atts[1].format = VK_FORMAT_D32_SFLOAT;
+        hdr_atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        hdr_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        hdr_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        hdr_atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        hdr_atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        hdr_atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        hdr_atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &color_ref;
+        sub.pDepthStencilAttachment = &depth_ref;
+
+        VkSubpassDependency dep{};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.attachmentCount = 2;
+        rpci.pAttachments = hdr_atts;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        vk_check(vkCreateRenderPass(device, &rpci, nullptr, &hdr_render_pass), "hdr_render_pass");
+
+        // Pass 2: LDR Tonemap (R8G8B8A8_UNORM -> TRANSFER_SRC_OPTIMAL)
+        VkAttachmentDescription ldr_att{};
+        ldr_att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ldr_att.samples = VK_SAMPLE_COUNT_1_BIT;
+        ldr_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ldr_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ldr_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ldr_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ldr_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ldr_att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+        VkAttachmentReference ldr_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription tsub{};
+        tsub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        tsub.colorAttachmentCount = 1;
+        tsub.pColorAttachments = &ldr_ref;
+
+        VkSubpassDependency tdep{};
+        tdep.srcSubpass = 0;
+        tdep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        tdep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        tdep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        tdep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        tdep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        VkRenderPassCreateInfo trpci{};
+        trpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        trpci.attachmentCount = 1;
+        trpci.pAttachments = &ldr_att;
+        trpci.subpassCount = 1;
+        trpci.pSubpasses = &tsub;
+        trpci.dependencyCount = 1;
+        trpci.pDependencies = &tdep;
+        vk_check(vkCreateRenderPass(device, &trpci, nullptr, &tonemap_render_pass), "tonemap_render_pass");
+    }
+
+    void create_descriptors_and_layouts() {
+        VkDescriptorSetLayoutBinding frame_bind{};
+        frame_bind.binding = 0;
+        frame_bind.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        frame_bind.descriptorCount = 1;
+        frame_bind.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        VkDescriptorSetLayoutCreateInfo fdsl{};
+        fdsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        fdsl.bindingCount = 1;
+        fdsl.pBindings = &frame_bind;
+        vk_check(vkCreateDescriptorSetLayout(device, &fdsl, nullptr, &frame_dsl), "frame_dsl");
+
+        VkDescriptorSetLayoutBinding tm_bind{};
+        tm_bind.binding = 0;
+        tm_bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        tm_bind.descriptorCount = 1;
+        tm_bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        VkDescriptorSetLayoutCreateInfo tdsl{};
+        tdsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        tdsl.bindingCount = 1;
+        tdsl.pBindings = &tm_bind;
+        vk_check(vkCreateDescriptorSetLayout(device, &tdsl, nullptr, &tonemap_dsl), "tonemap_dsl");
+
+        VkDescriptorPoolSize pool_sizes[2]{
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
+        };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 8;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = pool_sizes;
+        vk_check(vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool), "vkCreateDescriptorPool");
+
+        VkDescriptorSetLayout layouts[2] = {frame_dsl, tonemap_dsl};
+        VkDescriptorSet sets[2]{};
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pool;
+        dsai.descriptorSetCount = 2;
+        dsai.pSetLayouts = layouts;
+        vk_check(vkAllocateDescriptorSets(device, &dsai, sets), "vkAllocateDescriptorSets");
+        frame_ds = sets[0];
+        tonemap_ds = sets[1];
+
+        frame_ubo = create_buffer(
+            sizeof(FrameUniforms),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true);
+
+        VkDescriptorBufferInfo dbi{frame_ubo.buffer, 0, sizeof(FrameUniforms)};
+        VkWriteDescriptorSet wds{};
+        wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds.dstSet = frame_ds;
+        wds.dstBinding = 0;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        wds.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vk_check(vkCreateSampler(device, &sci, nullptr, &hdr_sampler), "vkCreateSampler");
+
+        VkPushConstantRange mat_pc{};
+        mat_pc.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        mat_pc.offset = 0;
+        mat_pc.size = sizeof(MaterialUniforms);
+
+        VkPipelineLayoutCreateInfo splci{};
+        splci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        splci.setLayoutCount = 1;
+        splci.pSetLayouts = &frame_dsl;
+        splci.pushConstantRangeCount = 1;
+        splci.pPushConstantRanges = &mat_pc;
+        vk_check(vkCreatePipelineLayout(device, &splci, nullptr, &scene_pipe_layout), "scene_pipe_layout");
+
+        VkPushConstantRange tm_pc{};
+        tm_pc.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        tm_pc.offset = 0;
+        tm_pc.size = sizeof(TonemapParams);
+
+        VkPipelineLayoutCreateInfo tplci{};
+        tplci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        tplci.setLayoutCount = 1;
+        tplci.pSetLayouts = &tonemap_dsl;
+        tplci.pushConstantRangeCount = 1;
+        tplci.pPushConstantRanges = &tm_pc;
+        vk_check(vkCreatePipelineLayout(device, &tplci, nullptr, &tonemap_pipe_layout), "tonemap_pipe_layout");
+    }
+
+    void create_pipelines() {
+        VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.dynamicStateCount = 2;
+        dyn.pDynamicStates = dyn_states;
+
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineRasterizationStateCreateInfo rast{};
+        rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rast.polygonMode = VK_POLYGON_MODE_FILL;
+        rast.cullMode = VK_CULL_MODE_NONE;
+        rast.frontFace = VK_FRONT_FACE_CLOCKWISE;
+        rast.lineWidth = 1.0f;
+
+        auto make_stage = [](VkShaderStageFlagBits stage, VkShaderModule mod) {
+            VkPipelineShaderStageCreateInfo s{};
+            s.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            s.stage = stage;
+            s.module = mod;
+            s.pName = "main";
+            return s;
+        };
+
+        // Instance attribute bindings shared across instanced pipelines
+        auto instance_attrs = [](uint32_t binding) {
+            std::array<VkVertexInputAttributeDescription, 5> a{};
+            for (uint32_t i = 0; i < 4; ++i) {
+                a[i] = {4 + i, binding, VK_FORMAT_R32G32B32A32_SFLOAT, i * 16};
+            }
+            a[4] = {8, binding, VK_FORMAT_R32G32B32A32_SFLOAT, 64};
+            return a;
+        };
+
+        // 1. Depth Pre-Pass Pipeline
+        {
+            VkShaderModule vs = create_shader("depth_prepass.vert.spv");
+            VkPipelineShaderStageCreateInfo stages[1] = {make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs)};
+
+            VkVertexInputBindingDescription binds[2]{
+                {0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX},
+                {1, sizeof(GpuInstance), VK_VERTEX_INPUT_RATE_INSTANCE},
+            };
+            auto ia = instance_attrs(1);
+            VkVertexInputAttributeDescription attrs[6]{
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                ia[0], ia[1], ia[2], ia[3], ia[4],
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vi.vertexBindingDescriptionCount = 2;
+            vi.pVertexBindingDescriptions = binds;
+            vi.vertexAttributeDescriptionCount = 6;
+            vi.pVertexAttributeDescriptions = attrs;
+
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+            VkPipelineDepthStencilStateCreateInfo ds{};
+            ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+            ds.depthTestEnable = VK_TRUE;
+            ds.depthWriteEnable = VK_TRUE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS;
+
+            VkPipelineColorBlendAttachmentState cba{};
+            cba.colorWriteMask = 0;
+            VkPipelineColorBlendStateCreateInfo cb{};
+            cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+            cb.attachmentCount = 1;
+            cb.pAttachments = &cba;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 1;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &ds;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = scene_pipe_layout;
+            gpci.renderPass = hdr_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &depth_prepass_pipe),
+                     "depth_prepass_pipe");
+            vkDestroyShaderModule(device, vs, nullptr);
+        }
+
+        // 2. PBR Forward Pipeline
+        {
+            VkShaderModule vs = create_shader("pbr_forward.vert.spv");
+            VkShaderModule fs = create_shader("pbr_forward.frag.spv");
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs),
+                make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs),
+            };
+
+            VkVertexInputBindingDescription binds[2]{
+                {0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX},
+                {1, sizeof(GpuInstance), VK_VERTEX_INPUT_RATE_INSTANCE},
+            };
+            auto ia = instance_attrs(1);
+            VkVertexInputAttributeDescription attrs[9]{
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+                {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
+                {3, 0, VK_FORMAT_R32_SFLOAT, 32},
+                ia[0], ia[1], ia[2], ia[3], ia[4],
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vi.vertexBindingDescriptionCount = 2;
+            vi.pVertexBindingDescriptions = binds;
+            vi.vertexAttributeDescriptionCount = 9;
+            vi.pVertexAttributeDescriptions = attrs;
+
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+            VkPipelineDepthStencilStateCreateInfo ds{};
+            ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+            ds.depthTestEnable = VK_TRUE;
+            ds.depthWriteEnable = VK_TRUE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+            VkPipelineColorBlendAttachmentState cba{};
+            cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb{};
+            cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+            cb.attachmentCount = 1;
+            cb.pAttachments = &cba;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &ds;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = scene_pipe_layout;
+            gpci.renderPass = hdr_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pbr_pipe), "pbr_pipe");
+            vkDestroyShaderModule(device, vs, nullptr);
+            vkDestroyShaderModule(device, fs, nullptr);
+        }
+
+        VkPipelineColorBlendAttachmentState alpha_cba{};
+        alpha_cba.blendEnable = VK_TRUE;
+        alpha_cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        alpha_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        alpha_cba.colorBlendOp = VK_BLEND_OP_ADD;
+        alpha_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        alpha_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        alpha_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        alpha_cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+        VkPipelineColorBlendStateCreateInfo alpha_cb{};
+        alpha_cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        alpha_cb.attachmentCount = 1;
+        alpha_cb.pAttachments = &alpha_cba;
+
+        VkPipelineDepthStencilStateCreateInfo read_ds{};
+        read_ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        read_ds.depthTestEnable = VK_TRUE;
+        read_ds.depthWriteEnable = VK_FALSE;
+        read_ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        // 3. Instanced Wireframe Pipeline
+        {
+            VkShaderModule vs = create_shader("wireframe.vert.spv");
+            VkShaderModule fs = create_shader("wireframe.frag.spv");
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs),
+                make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs),
+            };
+            VkVertexInputBindingDescription binds[2]{
+                {0, sizeof(float) * 3, VK_VERTEX_INPUT_RATE_VERTEX},
+                {1, sizeof(GpuInstance), VK_VERTEX_INPUT_RATE_INSTANCE},
+            };
+            auto ia = instance_attrs(1);
+            VkVertexInputAttributeDescription attrs[6]{
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                ia[0], ia[1], ia[2], ia[3], ia[4],
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vi.vertexBindingDescriptionCount = 2;
+            vi.pVertexBindingDescriptions = binds;
+            vi.vertexAttributeDescriptionCount = 6;
+            vi.pVertexAttributeDescriptions = attrs;
+
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &read_ds;
+            gpci.pColorBlendState = &alpha_cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = scene_pipe_layout;
+            gpci.renderPass = hdr_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &wireframe_pipe),
+                     "wireframe_pipe");
+            vkDestroyShaderModule(device, vs, nullptr);
+            vkDestroyShaderModule(device, fs, nullptr);
+        }
+
+        // 4. Infinite Workplane Grid Pipeline
+        {
+            VkShaderModule vs = create_shader("grid.vert.spv");
+            VkShaderModule fs = create_shader("grid.frag.spv");
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs),
+                make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs),
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &read_ds;
+            gpci.pColorBlendState = &alpha_cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = scene_pipe_layout;
+            gpci.renderPass = hdr_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &grid_pipe), "grid_pipe");
+            vkDestroyShaderModule(device, vs, nullptr);
+            vkDestroyShaderModule(device, fs, nullptr);
+        }
+
+        // 5. Selection Overlay Pipelines (Triangles & Lines)
+        {
+            VkShaderModule vs = create_shader("selection_overlay.vert.spv");
+            VkShaderModule fs = create_shader("selection_overlay.frag.spv");
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs),
+                make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs),
+            };
+            VkVertexInputBindingDescription bind{0, sizeof(OverlayVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+            VkVertexInputAttributeDescription attrs[2]{
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 12},
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vi.vertexBindingDescriptionCount = 1;
+            vi.pVertexBindingDescriptions = &bind;
+            vi.vertexAttributeDescriptionCount = 2;
+            vi.pVertexAttributeDescriptions = attrs;
+
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &read_ds;
+            gpci.pColorBlendState = &alpha_cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = scene_pipe_layout;
+            gpci.renderPass = hdr_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &overlay_tri_pipe),
+                     "overlay_tri_pipe");
+
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &overlay_line_pipe),
+                     "overlay_line_pipe");
+
+            vkDestroyShaderModule(device, vs, nullptr);
+            vkDestroyShaderModule(device, fs, nullptr);
+        }
+
+        // 6. Fullscreen ACES Filmic Tonemap Pipeline
+        {
+            VkShaderModule vs = create_shader("tonemap.vert.spv");
+            VkShaderModule fs = create_shader("tonemap.frag.spv");
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                make_stage(VK_SHADER_STAGE_VERTEX_BIT, vs),
+                make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs),
+            };
+            VkPipelineVertexInputStateCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            VkPipelineInputAssemblyStateCreateInfo iasm{};
+            iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineDepthStencilStateCreateInfo no_ds{};
+            no_ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+            VkPipelineColorBlendAttachmentState cba{};
+            cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb{};
+            cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+            cb.attachmentCount = 1;
+            cb.pAttachments = &cba;
+
+            VkGraphicsPipelineCreateInfo gpci{};
+            gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &iasm;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rast;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &no_ds;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &dyn;
+            gpci.layout = tonemap_pipe_layout;
+            gpci.renderPass = tonemap_render_pass;
+            vk_check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &tonemap_pipe),
+                     "tonemap_pipe");
+            vkDestroyShaderModule(device, vs, nullptr);
+            vkDestroyShaderModule(device, fs, nullptr);
+        }
+    }
+
+    void destroy_targets() {
+        if (hdr_fb) { vkDestroyFramebuffer(device, hdr_fb, nullptr); hdr_fb = VK_NULL_HANDLE; }
+        if (tonemap_fb) { vkDestroyFramebuffer(device, tonemap_fb, nullptr); tonemap_fb = VK_NULL_HANDLE; }
+        hdr_color.destroy(device);
+        depth_image.destroy(device);
+        ldr_color.destroy(device);
+        readback_buf.destroy(device);
+    }
+
+    void create_targets(uint32_t w, uint32_t h) {
+        width = std::max(w, 1u);
+        height = std::max(h, 1u);
+
+        hdr_color = create_image(
+            width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+
+        depth_image = create_image(
+            width, height, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+
+        ldr_color = create_image(
+            width, height, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+
+        VkImageView hdr_views[2] = {hdr_color.view, depth_image.view};
+        VkFramebufferCreateInfo fb1{};
+        fb1.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb1.renderPass = hdr_render_pass;
+        fb1.attachmentCount = 2;
+        fb1.pAttachments = hdr_views;
+        fb1.width = width;
+        fb1.height = height;
+        fb1.layers = 1;
+        vk_check(vkCreateFramebuffer(device, &fb1, nullptr, &hdr_fb), "hdr_fb");
+
+        VkFramebufferCreateInfo fb2{};
+        fb2.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb2.renderPass = tonemap_render_pass;
+        fb2.attachmentCount = 1;
+        fb2.pAttachments = &ldr_color.view;
+        fb2.width = width;
+        fb2.height = height;
+        fb2.layers = 1;
+        vk_check(vkCreateFramebuffer(device, &fb2, nullptr, &tonemap_fb), "tonemap_fb");
+
+        VkDescriptorImageInfo dii{hdr_sampler, hdr_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wds{};
+        wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds.dstSet = tonemap_ds;
+        wds.dstBinding = 0;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wds.pImageInfo = &dii;
+        vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+
+        readback_buf = create_buffer(
+            static_cast<VkDeviceSize>(width) * height * 4,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true);
+        std::memset(readback_buf.mapped, 0, static_cast<size_t>(width) * height * 4);
+    }
+
+    void resize(uint32_t w, uint32_t h) {
+        w = std::max(w, 1u);
+        h = std::max(h, 1u);
+        if (w == width && h == height) return;
+        vkDeviceWaitIdle(device);
+        destroy_targets();
+        create_targets(w, h);
+    }
+
+    void clear_scene_cache() {
+        vkDeviceWaitIdle(device);
+        for (auto& [id, gm] : gpu_meshes) gm.destroy(device);
+        gpu_meshes.clear();
+    }
+
+    void upload_full_mesh(MeshId mesh_id, const HalfEdgeMesh& mesh, const FalloffCallback& falloff_fn) {
+        auto it = gpu_meshes.find(mesh_id);
+        if (it != gpu_meshes.end()) {
+            vkDeviceWaitIdle(device);
+            it->second.destroy(device);
+            gpu_meshes.erase(it);
+        }
+
+        GpuMesh gm;
+        gm.cpu_cache = mesh.triangulate();
+        gm.synced_generation = mesh.generation;
+
+        std::optional<std::vector<float>> weights =
+            falloff_fn ? falloff_fn(mesh_id, gm.cpu_cache.positions) : std::nullopt;
+
+        size_t n = gm.cpu_cache.positions.size();
+        gm.cpu_vertices.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            GpuVertex& v = gm.cpu_vertices[i];
+            std::memcpy(v.position, gm.cpu_cache.positions[i].data(), 12);
+            std::memcpy(v.normal, gm.cpu_cache.normals[i].data(), 12);
+            std::memcpy(v.uv, gm.cpu_cache.uvs[i].data(), 8);
+            v.falloff_weight = (weights && i < weights->size()) ? (*weights)[i] : 0.0f;
+        }
+
+        VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (!gm.cpu_vertices.empty()) {
+            VkDeviceSize bytes = gm.cpu_vertices.size() * sizeof(GpuVertex);
+            gm.vertex_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+            std::memcpy(gm.vertex_buf.mapped, gm.cpu_vertices.data(), bytes);
+        }
+        if (!gm.cpu_cache.indices.empty()) {
+            VkDeviceSize bytes = gm.cpu_cache.indices.size() * sizeof(uint32_t);
+            gm.index_buf = create_buffer(bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_coh, true);
+            std::memcpy(gm.index_buf.mapped, gm.cpu_cache.indices.data(), bytes);
+            gm.index_count = static_cast<uint32_t>(gm.cpu_cache.indices.size());
+        }
+        if (!gm.cpu_cache.wireframe_positions.empty()) {
+            VkDeviceSize bytes = gm.cpu_cache.wireframe_positions.size() * sizeof(float) * 3;
+            gm.wire_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+            std::memcpy(gm.wire_buf.mapped, gm.cpu_cache.wireframe_positions.data(), bytes);
+            gm.wire_vertex_count = static_cast<uint32_t>(gm.cpu_cache.wireframe_positions.size());
+        }
+
+        gpu_meshes.emplace(mesh_id, std::move(gm));
+        ++pending_full_uploads;
+    }
+
+    void sync_scene(Scene& scene, const FalloffCallback& falloff_fn) {
+        // Drop GPU meshes no longer present in scene.
+        for (auto it = gpu_meshes.begin(); it != gpu_meshes.end();) {
+            if (!scene.meshes.contains(it->first)) {
+                vkDeviceWaitIdle(device);
+                it->second.destroy(device);
+                it = gpu_meshes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        scene.meshes.for_each([&](MeshId mesh_id, HalfEdgeMesh& mesh) {
+            auto it = gpu_meshes.find(mesh_id);
+            bool needs_full = (it == gpu_meshes.end()) || mesh.dirty.topology;
+            if (needs_full) {
+                upload_full_mesh(mesh_id, mesh, falloff_fn);
+                mesh.clear_dirty();
+                return;
+            }
+
+            GpuMesh& gm = it->second;
+            std::optional<std::vector<float>> weights =
+                falloff_fn ? falloff_fn(mesh_id, gm.cpu_cache.positions) : std::nullopt;
+
+            if (mesh.dirty.positions || mesh.dirty.normals || mesh.generation != gm.synced_generation) {
+                DirtyChunkUpdate upd = gm.cpu_cache.update_dirty_chunks(mesh);
+                gm.synced_generation = mesh.generation;
+
+                size_t total_verts = gm.cpu_vertices.size();
+                for (size_t chunk : upd.vertex_chunks) {
+                    size_t start = chunk * kDirtyChunkSize;
+                    size_t end = std::min(start + kDirtyChunkSize, total_verts);
+                    if (start >= end) continue;
+                    for (size_t i = start; i < end; ++i) {
+                        GpuVertex& v = gm.cpu_vertices[i];
+                        std::memcpy(v.position, gm.cpu_cache.positions[i].data(), 12);
+                        std::memcpy(v.normal, gm.cpu_cache.normals[i].data(), 12);
+                        if (weights && i < weights->size()) v.falloff_weight = (*weights)[i];
+                    }
+                    if (gm.vertex_buf.mapped) {
+                        size_t byte_off = start * sizeof(GpuVertex);
+                        size_t byte_len = (end - start) * sizeof(GpuVertex);
+                        std::memcpy(static_cast<uint8_t*>(gm.vertex_buf.mapped) + byte_off,
+                                    gm.cpu_vertices.data() + start, byte_len);
+                        pending_dirty_bytes += byte_len;
+                        ++pending_dirty_chunks;
+                    }
+                }
+
+                size_t total_wires = gm.cpu_cache.wireframe_positions.size();
+                for (size_t chunk : upd.wireframe_chunks) {
+                    size_t start = chunk * kDirtyChunkSize;
+                    size_t end = std::min(start + kDirtyChunkSize, total_wires);
+                    if (start >= end || !gm.wire_buf.mapped) continue;
+                    size_t byte_off = start * sizeof(float) * 3;
+                    size_t byte_len = (end - start) * sizeof(float) * 3;
+                    std::memcpy(static_cast<uint8_t*>(gm.wire_buf.mapped) + byte_off,
+                                gm.cpu_cache.wireframe_positions.data() + start, byte_len);
+                    pending_dirty_bytes += byte_len;
+                    ++pending_dirty_chunks;
+                }
+
+                ++pending_partial_uploads;
+                mesh.clear_dirty();
+            } else if (weights && weights->size() == gm.cpu_vertices.size() && gm.vertex_buf.mapped) {
+                for (size_t i = 0; i < gm.cpu_vertices.size(); ++i) {
+                    gm.cpu_vertices[i].falloff_weight = (*weights)[i];
+                }
+                size_t bytes = gm.cpu_vertices.size() * sizeof(GpuVertex);
+                std::memcpy(gm.vertex_buf.mapped, gm.cpu_vertices.data(), bytes);
+                pending_dirty_bytes += bytes;
+                ++pending_partial_uploads;
+            }
+        });
+    }
+
+    void set_selection_overlay(const std::vector<OverlayVertex>& tris,
+                               const std::vector<OverlayVertex>& lines) {
+        vkDeviceWaitIdle(device);
+        VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        overlay_tri_count = static_cast<uint32_t>(tris.size());
+        if (!tris.empty()) {
+            VkDeviceSize bytes = tris.size() * sizeof(OverlayVertex);
+            if (overlay_tri_buf.size < bytes) {
+                overlay_tri_buf.destroy(device);
+                overlay_tri_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+            }
+            std::memcpy(overlay_tri_buf.mapped, tris.data(), bytes);
+        }
+
+        overlay_line_count = static_cast<uint32_t>(lines.size());
+        if (!lines.empty()) {
+            VkDeviceSize bytes = lines.size() * sizeof(OverlayVertex);
+            if (overlay_line_buf.size < bytes) {
+                overlay_line_buf.destroy(device);
+                overlay_line_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+            }
+            std::memcpy(overlay_line_buf.mapped, lines.data(), bytes);
+        }
+    }
+
+    RenderStats render_scene(const Scene& scene,
+                             std::optional<InstanceId> selected_instance,
+                             const RenderGraphConfig& cfg) {
+        auto t0 = std::chrono::steady_clock::now();
+
+        RenderStats stats{};
+        stats.shading_mode = scene.shading_mode;
+        stats.full_uploads = pending_full_uploads;
+        stats.partial_uploads = pending_partial_uploads;
+        stats.dirty_chunks_uploaded = pending_dirty_chunks;
+        stats.dirty_bytes_uploaded = pending_dirty_bytes;
+        pending_full_uploads = 0;
+        pending_partial_uploads = 0;
+        pending_dirty_chunks = 0;
+        pending_dirty_bytes = 0;
+
+        float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
+        Mat4 view = scene.camera.view_matrix();
+        Mat4 proj_zo = scene.camera.projection_matrix(aspect);
+        Mat4 proj_vk = Mat4::perspective_rh_vk(scene.camera.fov_y, aspect,
+                                               scene.camera.near_plane, scene.camera.far_plane);
+        Mat4 vp_vk = proj_vk * view;
+        Frustum frustum = Frustum::from_view_proj(proj_zo * view);
+
+        // Key light
+        Vec3 light_dir = Vec3{-0.52f, -0.78f, -0.35f}.normalized();
+        std::array<float, 3> light_col = {1.0f, 0.98f, 0.94f};
+        float light_int = 3.2f;
+        scene.lights.for_each([&](LightId, const SceneLight& l) {
+            light_col = l.color;
+            light_int = l.intensity;
+        });
+
+        FrameUniforms frame{};
+        frame.view_proj = vp_vk.to_cols_array_2d();
+        Vec3 eye = scene.camera.eye();
+        frame.camera_pos_exposure = {eye.x, eye.y, eye.z, cfg.exposure};
+        frame.key_light_dir_intensity = {light_dir.x, light_dir.y, light_dir.z, light_int};
+        frame.key_light_color_mode = {light_col[0], light_col[1], light_col[2],
+                                      static_cast<float>(static_cast<uint32_t>(scene.shading_mode))};
+        std::memcpy(frame_ubo.mapped, &frame, sizeof(FrameUniforms));
+
+        // Frustum culling & batching by (MeshId, MaterialId)
+        using BatchKey = std::pair<MeshId, MaterialId>;
+        std::map<BatchKey, std::vector<GpuInstance>> batches;
+
+        scene.instances.for_each([&](InstanceId inst_id, const SceneInstance& inst) {
+            if (!inst.visible) return;
+            auto mit = gpu_meshes.find(inst.mesh);
+            if (mit == gpu_meshes.end()) return;
+            ++stats.total_instances;
+            uint64_t tri_cnt = mit->second.index_count / 3;
+            stats.triangles_total += tri_cnt;
+
+            Mat4 model = inst.transform.to_matrix();
+            if (cfg.frustum_culling) {
+                Aabb world_box = mit->second.cpu_cache.bounds.transform(model);
+                if (!frustum.intersects_aabb(world_box)) {
+                    ++stats.culled_instances;
+                    return;
+                }
+            }
+            ++stats.visible_instances;
+            stats.triangles += tri_cnt;
+
+            GpuInstance gi{};
+            gi.model = model.to_cols_array_2d();
+            gi.meta = {
+                (selected_instance && *selected_instance == inst_id) ? 1.0f : 0.0f,
+                cfg.show_falloff_heatmap ? 1.0f : 0.0f,
+                0.0f,
+                0.0f,
+            };
+            batches[{inst.mesh, inst.material}].push_back(gi);
+        });
+
+        struct DrawBatch {
+            MeshId mesh_id;
+            MaterialId mat_id;
+            uint32_t first_instance;
+            uint32_t instance_count;
+        };
+        std::vector<GpuInstance> flat_instances;
+        std::vector<DrawBatch> draw_batches;
+        draw_batches.reserve(batches.size());
+
+        for (const auto& [key, list] : batches) {
+            uint32_t first = static_cast<uint32_t>(flat_instances.size());
+            flat_instances.insert(flat_instances.end(), list.begin(), list.end());
+            draw_batches.push_back({key.first, key.second, first, static_cast<uint32_t>(list.size())});
+        }
+
+        vk_check(vkWaitForFences(device, 1, &render_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        vk_check(vkResetFences(device, 1, &render_fence), "vkResetFences");
+
+        if (!flat_instances.empty()) {
+            VkDeviceSize needed = flat_instances.size() * sizeof(GpuInstance);
+            if (instance_buf.size < needed) {
+                instance_buf.destroy(device);
+                instance_buf = create_buffer(
+                    needed * 2,
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    true);
+            }
+            std::memcpy(instance_buf.mapped, flat_instances.data(), needed);
+        }
+
+        vk_check(vkResetCommandBuffer(cmd_buf, 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd_buf, &cbbi), "vkBeginCommandBuffer");
+
+        VkViewport viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        VkRect2D scissor{{0, 0}, {width, height}};
+
+        // --- Pass 1: HDR 3D Scene ---
+        VkClearValue clears[2]{};
+        clears[0].color = {{0.032f, 0.036f, 0.044f, 1.0f}};
+        clears[1].depthStencil = {1.0f, 0};
+
+        VkRenderPassBeginInfo rp1{};
+        rp1.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rp1.renderPass = hdr_render_pass;
+        rp1.framebuffer = hdr_fb;
+        rp1.renderArea = scissor;
+        rp1.clearValueCount = 2;
+        rp1.pClearValues = clears;
+        vkCmdBeginRenderPass(cmd_buf, &rp1, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(cmd_buf, 0, 1, &viewport);
+        vkCmdSetScissor(cmd_buf, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, scene_pipe_layout,
+                                0, 1, &frame_ds, 0, nullptr);
+
+        bool draw_solid = (scene.shading_mode != ShadingMode::Wireframe);
+        bool draw_wire = (scene.shading_mode == ShadingMode::ShadedWireframe ||
+                          scene.shading_mode == ShadingMode::Wireframe);
+
+        if (draw_solid && cfg.depth_prepass && !draw_batches.empty()) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_prepass_pipe);
+            for (const auto& b : draw_batches) {
+                const auto& gm = gpu_meshes.at(b.mesh_id);
+                if (gm.index_count == 0) continue;
+                VkBuffer vbs[2] = {gm.vertex_buf.buffer, instance_buf.buffer};
+                VkDeviceSize offs[2] = {0, 0};
+                vkCmdBindVertexBuffers(cmd_buf, 0, 2, vbs, offs);
+                vkCmdBindIndexBuffer(cmd_buf, gm.index_buf.buffer, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd_buf, gm.index_count, b.instance_count, 0, 0, b.first_instance);
+            }
+        }
+
+        if (draw_solid && !draw_batches.empty()) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pbr_pipe);
+            for (const auto& b : draw_batches) {
+                const auto& gm = gpu_meshes.at(b.mesh_id);
+                if (gm.index_count == 0) continue;
+                PbrMaterial mat = scene.materials.contains(b.mat_id)
+                                      ? scene.materials[b.mat_id]
+                                      : PbrMaterial{};
+                MaterialUniforms mu{};
+                mu.base_color = mat.base_color;
+                mu.params = {mat.metallic, mat.roughness, mat.clearcoat, 0.0f};
+                mu.emissive = {mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0f};
+                vkCmdPushConstants(cmd_buf, scene_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(MaterialUniforms), &mu);
+
+                VkBuffer vbs[2] = {gm.vertex_buf.buffer, instance_buf.buffer};
+                VkDeviceSize offs[2] = {0, 0};
+                vkCmdBindVertexBuffers(cmd_buf, 0, 2, vbs, offs);
+                vkCmdBindIndexBuffer(cmd_buf, gm.index_buf.buffer, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd_buf, gm.index_count, b.instance_count, 0, 0, b.first_instance);
+                ++stats.draw_calls;
+            }
+        }
+
+        if (draw_wire && !draw_batches.empty()) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe_pipe);
+            for (const auto& b : draw_batches) {
+                const auto& gm = gpu_meshes.at(b.mesh_id);
+                if (gm.wire_vertex_count == 0) continue;
+                VkBuffer vbs[2] = {gm.wire_buf.buffer, instance_buf.buffer};
+                VkDeviceSize offs[2] = {0, 0};
+                vkCmdBindVertexBuffers(cmd_buf, 0, 2, vbs, offs);
+                vkCmdDraw(cmd_buf, gm.wire_vertex_count, b.instance_count, 0, b.first_instance);
+                if (!draw_solid) ++stats.draw_calls;
+            }
+        }
+
+        if (cfg.show_grid) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe);
+            vkCmdDraw(cmd_buf, 6, 1, 0, 0);
+        }
+
+        if (overlay_tri_count > 0 && overlay_tri_buf.buffer != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_tri_pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cmd_buf, 0, 1, &overlay_tri_buf.buffer, &off);
+            vkCmdDraw(cmd_buf, overlay_tri_count, 1, 0, 0);
+        }
+        if (overlay_line_count > 0 && overlay_line_buf.buffer != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_line_pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cmd_buf, 0, 1, &overlay_line_buf.buffer, &off);
+            vkCmdDraw(cmd_buf, overlay_line_count, 1, 0, 0);
+        }
+
+        vkCmdEndRenderPass(cmd_buf);
+
+        // --- Pass 2: HDR -> ACES Filmic Tonemap ---
+        VkRenderPassBeginInfo rp2{};
+        rp2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rp2.renderPass = tonemap_render_pass;
+        rp2.framebuffer = tonemap_fb;
+        rp2.renderArea = scissor;
+        vkCmdBeginRenderPass(cmd_buf, &rp2, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(cmd_buf, 0, 1, &viewport);
+        vkCmdSetScissor(cmd_buf, 0, 1, &scissor);
+        vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe);
+        vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe_layout,
+                                0, 1, &tonemap_ds, 0, nullptr);
+        TonemapParams tp{cfg.hdr_tonemap ? 1.0f : 0.0f, {0.0f, 0.0f, 0.0f}};
+        vkCmdPushConstants(cmd_buf, tonemap_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(TonemapParams), &tp);
+        vkCmdDraw(cmd_buf, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd_buf);
+
+        // Copy LDR image to persistently mapped readback buffer for Qt 6.10.3 QImage presentation.
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {width, height, 1};
+        vkCmdCopyImageToBuffer(cmd_buf, ldr_color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback_buf.buffer, 1, &region);
+
+        vk_check(vkEndCommandBuffer(cmd_buf), "vkEndCommandBuffer");
+
+        auto t_prep = std::chrono::steady_clock::now();
+        stats.cpu_prep_ms = std::chrono::duration<float, std::milli>(t_prep - t0).count();
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf;
+        vk_check(vkQueueSubmit(queue, 1, &si, render_fence), "vkQueueSubmit");
+        vk_check(vkWaitForFences(device, 1, &render_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(end)");
+
+        auto t_end = std::chrono::steady_clock::now();
+        stats.frame_time_ms = std::chrono::duration<float, std::milli>(t_end - t0).count();
+        return stats;
+    }
+};
+
+VulkanBackend::VulkanBackend(uint32_t width, uint32_t height, const std::filesystem::path& shader_dir)
+    : impl_(std::make_unique<Impl>(width, height, shader_dir)) {}
+
+VulkanBackend::~VulkanBackend() = default;
+
+bool VulkanBackend::is_available() {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "MatCADProbe";
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    uint32_t count = 0;
+    vkEnumeratePhysicalDevices(inst, &count, nullptr);
+    vkDestroyInstance(inst, nullptr);
+    return count > 0;
+}
+
+BackendInfo VulkanBackend::info() const { return impl_->backend_info; }
+uint32_t VulkanBackend::width() const { return impl_->width; }
+uint32_t VulkanBackend::height() const { return impl_->height; }
+void VulkanBackend::resize(uint32_t w, uint32_t h) { impl_->resize(w, h); }
+void VulkanBackend::clear_scene_cache() { impl_->clear_scene_cache(); }
+void VulkanBackend::set_selection_overlay(const std::vector<OverlayVertex>& tris,
+                                          const std::vector<OverlayVertex>& lines) {
+    impl_->set_selection_overlay(tris, lines);
+}
+void VulkanBackend::sync_scene(Scene& scene, const FalloffCallback& falloff_fn) {
+    impl_->sync_scene(scene, falloff_fn);
+}
+RenderStats VulkanBackend::render_scene(const Scene& scene,
+                                        std::optional<InstanceId> selected_instance,
+                                        const RenderGraphConfig& cfg) {
+    return impl_->render_scene(scene, selected_instance, cfg);
+}
+const uint8_t* VulkanBackend::readback_rgba() const {
+    return static_cast<const uint8_t*>(impl_->readback_buf.mapped);
+}
+
+} // namespace matcad

@@ -1,0 +1,236 @@
+#include "matcad/bvh.hpp"
+#include "matcad/io.hpp"
+#include "matcad/math.hpp"
+#include "matcad/mesh.hpp"
+#include "matcad/ops.hpp"
+#include "matcad/scene.hpp"
+#include "matcad/viewport_renderer.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <thread>
+
+using namespace matcad;
+
+#define REQUIRE(cond)                                                                              \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::cerr << "FAILED: " #cond " at " << __FILE__ << ":" << __LINE__ << "\n";          \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+int test_math() {
+    Vec3 v0{-1.0f, 0.0f, -1.0f};
+    Vec3 v1{1.0f, 0.0f, -1.0f};
+    Vec3 v2{0.0f, 0.0f, 1.0f};
+    auto hit_ray = Ray::create({0.0f, 2.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
+    REQUIRE(hit_ray.has_value());
+    auto t = hit_ray->intersect_triangle(v0, v1, v2);
+    REQUIRE(t.has_value());
+    REQUIRE(std::abs(*t - 2.0f) < 1e-5f);
+
+    auto miss_ray = Ray::create({5.0f, 2.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
+    REQUIRE(!miss_ray->intersect_triangle(v0, v1, v2).has_value());
+
+    Mat4 view = Mat4::look_at_rh({0.0f, 0.0f, 5.0f}, Vec3::zero(), Vec3::unit_y());
+    Mat4 proj = Mat4::perspective_rh_zo(to_radians(60.0f), 16.0f / 9.0f, 0.1f, 50.0f);
+    Frustum f = Frustum::from_view_proj(proj * view);
+    Aabb local = Aabb::from_min_max(Vec3::splat(-0.5f), Vec3::splat(0.5f));
+    REQUIRE(f.intersects_aabb(local));
+    REQUIRE(!f.intersects_aabb(local.transform(Mat4::from_translation({0.0f, 0.0f, 10.0f}))));
+    REQUIRE(!f.intersects_aabb(local.transform(Mat4::from_translation({40.0f, 0.0f, 0.0f}))));
+    REQUIRE(!f.intersects_aabb(local.transform(Mat4::from_translation({0.0f, 0.0f, -80.0f}))));
+    return 0;
+}
+
+int test_mesh_and_dirty_chunks() {
+    auto cube = HalfEdgeMesh::unit_cube(0.5f);
+    REQUIRE(cube.vertices.size() == 8);
+    REQUIRE(cube.edges.size() == 12);
+    REQUIRE(cube.half_edges.size() == 24);
+    REQUIRE(cube.faces.size() == 6);
+    REQUIRE(!cube.validate().has_value());
+    auto r = cube.triangulate();
+    REQUIRE(r.indices.size() == 36);
+    REQUIRE(r.triangle_faces.size() == 12);
+    REQUIRE(r.wireframe_positions.size() == 24);
+
+    auto sphere = HalfEdgeMesh::uv_sphere(1.0f, 32, 24);
+    REQUIRE(!sphere.validate().has_value());
+    auto cache = sphere.triangulate();
+    sphere.clear_dirty();
+
+    size_t total_chunks = (cache.positions.size() + kDirtyChunkSize - 1) / kDirtyChunkSize;
+    REQUIRE(total_chunks > 6);
+    auto keys = sphere.vertices.keys();
+    REQUIRE(!keys.empty());
+    Vec3 old_pos = sphere.vertices[keys[0]].position;
+    REQUIRE(sphere.set_vertex_position(keys[0], old_pos + Vec3{0.0f, 0.25f, 0.0f}));
+    REQUIRE(!sphere.dirty.topology);
+    REQUIRE(sphere.dirty_vertices.size() == 1);
+
+    auto upd = cache.update_dirty_chunks(sphere);
+    REQUIRE(!upd.vertex_chunks.empty());
+    REQUIRE(upd.vertex_chunks.size() < total_chunks);
+    REQUIRE(std::abs(cache.bounds.max.y - 1.25f) < 1e-4f);
+
+    REQUIRE(!HalfEdgeMesh::torus(0.75f, 0.25f, 24, 16).validate().has_value());
+    REQUIRE(!HalfEdgeMesh::cylinder(0.4f, 1.0f, 16).validate().has_value());
+    REQUIRE(!HalfEdgeMesh::plane_grid(4.0f, 8, 8).validate().has_value());
+    return 0;
+}
+
+int test_bvh_and_ops() {
+    auto scene = Scene::with_starter_cube();
+    auto keys = scene.instances.keys();
+    REQUIRE(keys.size() == 1);
+    const auto& inst = scene.instances[keys[0]];
+    const auto& mesh = scene.meshes[inst.mesh];
+    auto data = mesh.triangulate();
+    auto blas = LinearBvh::from_indexed(data.positions, data.indices);
+
+    auto ray = Ray::create({0.45f, 0.92f, 3.0f}, {0.0f, 0.0f, -1.0f});
+    REQUIRE(ray.has_value());
+    auto hit = pick_instance_blas(*ray, keys[0], inst.mesh, mesh,
+                                  inst.transform.to_matrix(), blas, data.triangle_faces, 100.0f);
+    REQUIRE(hit.has_value());
+    REQUIRE(hit->face_id.has_value());
+    REQUIRE(hit->edge_id.has_value());
+    REQUIRE(hit->vertex_id.has_value());
+    REQUIRE(std::abs(hit->world_point.z - 0.5f) < 1e-4f);
+
+    // Undo / Redo roundtrip
+    auto cube = HalfEdgeMesh::unit_cube(0.5f);
+    MeshSelection sel;
+    for (auto v : cube.vertices.keys()) sel.vertices.insert(v);
+    std::vector<std::pair<VertexId, Vec3>> orig;
+    cube.vertices.for_each([&](VertexId id, const Vertex& v) { orig.emplace_back(id, v.position); });
+
+    ToolPipe pipe;
+    pipe.falloff = Falloff::linear({0.0f, 0.5f, 0.0f}, {0.0f, -0.5f, 0.0f});
+    UndoStack undo;
+    auto delta = translate_selection(cube, sel, pipe, {0.0f, 1.0f, 0.0f});
+    REQUIRE(delta.has_value());
+    undo.push_applied(std::move(*delta));
+    REQUIRE(!cube.validate().has_value());
+    REQUIRE(undo.undo(cube));
+    for (const auto& [vid, pos] : orig) {
+        REQUIRE((cube.vertices[vid].position - pos).length() < 1e-5f);
+    }
+    REQUIRE(undo.redo(cube));
+    REQUIRE(!cube.validate().has_value());
+    return 0;
+}
+
+int test_io_and_async() {
+    auto cube = HalfEdgeMesh::unit_cube(1.0f);
+    std::string obj = export_obj_str(cube);
+    auto cube_obj = import_obj_str(obj);
+    REQUIRE(cube_obj.vertices.size() == 8);
+    REQUIRE(cube_obj.faces.size() == 6);
+    REQUIRE(!cube_obj.validate().has_value());
+
+    auto stl_bytes = export_stl_bytes(cube);
+    REQUIRE(stl_bytes.size() == 84 + 12 * 50);
+    auto cube_stl = import_stl_bytes(stl_bytes);
+    REQUIRE(cube_stl.vertices.size() == 8);
+    REQUIRE(cube_stl.faces.size() == 12);
+    REQUIRE(!cube_stl.validate().has_value());
+
+    auto torus = HalfEdgeMesh::torus(0.7f, 0.2f, 16, 12);
+    auto glb = export_glb_bytes(torus);
+    REQUIRE(glb.size() > 20 && glb[0] == 'g' && glb[1] == 'l' && glb[2] == 'T' && glb[3] == 'F');
+    auto torus_glb = import_glb_bytes(glb);
+    REQUIRE(torus_glb.vertices.size() == torus.vertices.size());
+    REQUIRE(torus_glb.triangle_count() == torus.triangle_count());
+    REQUIRE(!torus_glb.validate().has_value());
+
+    auto tmp = std::filesystem::temp_directory_path() / "matcad_cpp_async_test.glb";
+    AsyncMeshLoader loader;
+    uint64_t exp_id = loader.enqueue_export(tmp, cube);
+    bool exported = false;
+    for (int i = 0; i < 200 && !exported; ++i) {
+        for (const auto& ev : loader.poll_exports()) {
+            REQUIRE(ev.job_id == exp_id);
+            REQUIRE(ev.ok);
+            exported = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(exported);
+
+    uint64_t imp_id = loader.enqueue_import(tmp);
+    bool imported = false;
+    for (int i = 0; i < 200 && !imported; ++i) {
+        for (const auto& ev : loader.poll_imports()) {
+            REQUIRE(ev.job_id == imp_id);
+            REQUIRE(ev.mesh.has_value());
+            REQUIRE(ev.mesh->vertices.size() == 8);
+            imported = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::filesystem::remove(tmp);
+    REQUIRE(imported);
+    REQUIRE(loader.pending_count() == 0);
+    return 0;
+}
+
+int test_vulkan_render() {
+    if (!ViewportRenderer::is_backend_available(GraphicsBackend::Vulkan)) {
+        std::cout << "[SKIP] Vulkan adapter not available in environment\n";
+        return 0;
+    }
+    ViewportRenderer renderer(320, 180, GraphicsBackend::Vulkan);
+    auto info = renderer.info();
+    std::cout << "[INFO] Vulkan adapter: " << info.adapter_name << " (Vulkan " << info.api_version << ")\n";
+
+    Scene scene = Scene::with_studio_showcase();
+    RenderGraphConfig cfg;
+    renderer.sync_scene(scene);
+    auto insts = scene.instances.keys();
+    auto stats1 = renderer.render_scene(scene, insts[0], cfg);
+    REQUIRE(stats1.draw_calls == 4);
+    REQUIRE(stats1.full_uploads == 4);
+    REQUIRE(stats1.triangles > 1000);
+
+    // Check non-empty rendered output
+    const uint8_t* rgba = renderer.readback_rgba();
+    REQUIRE(rgba != nullptr);
+    size_t non_black = 0;
+    for (size_t i = 0; i < 320 * 180; ++i) {
+        if (rgba[i * 4 + 0] > 20 || rgba[i * 4 + 1] > 20 || rgba[i * 4 + 2] > 20) ++non_black;
+    }
+    REQUIRE(non_black > 500);
+
+    // Verify dirty-chunk partial upload on 1-vertex edit
+    auto mesh_id = scene.instances[insts[1]].mesh; // SubD sphere
+    auto& sphere = scene.meshes[mesh_id];
+    auto vkeys = sphere.vertices.keys();
+    sphere.set_vertex_position(vkeys[0], sphere.vertices[vkeys[0]].position + Vec3{0.0f, 0.2f, 0.0f});
+    renderer.sync_scene(scene);
+    auto stats2 = renderer.render_scene(scene, insts[1], cfg);
+    REQUIRE(stats2.full_uploads == 0);
+    REQUIRE(stats2.partial_uploads == 1);
+    REQUIRE(stats2.dirty_chunks_uploaded > 0);
+    return 0;
+}
+
+int main() {
+    if (test_math() != 0) return 1;
+    std::cout << "[PASS] math\n";
+    if (test_mesh_and_dirty_chunks() != 0) return 1;
+    std::cout << "[PASS] mesh + dirty_chunks\n";
+    if (test_bvh_and_ops() != 0) return 1;
+    std::cout << "[PASS] bvh + ops + undo\n";
+    if (test_io_and_async() != 0) return 1;
+    std::cout << "[PASS] io (OBJ/STL/GLB/async)\n";
+    if (test_vulkan_render() != 0) return 1;
+    std::cout << "[PASS] vulkan_render + dirty_chunk_upload\n";
+    std::cout << "All MatCAD C++20 core & Vulkan tests passed!\n";
+    return 0;
+}

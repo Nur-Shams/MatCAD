@@ -1,0 +1,26 @@
+# Build outputs
+/build/
+/dist/
+/out/
+*.so
+*.pyd
+*.dll
+*.dylib
+*.exe
+*.spv
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.ppm
+*.png
