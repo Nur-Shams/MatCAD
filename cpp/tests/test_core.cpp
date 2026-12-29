@@ -2,6 +2,7 @@
 #include "matcad/io.hpp"
 #include "matcad/math.hpp"
 #include "matcad/mesh.hpp"
+#include "matcad/modeling.hpp"
 #include "matcad/ops.hpp"
 #include "matcad/scene.hpp"
 #include "matcad/viewport_renderer.hpp"
@@ -221,6 +222,65 @@ int test_gpu_backend(GraphicsBackend backend, const char* label) {
     return 0;
 }
 
+int test_phase2_modeling_and_selection() {
+    // 1. Primitives Cone & Capsule
+    auto cone = make_cone(0.5f, 1.0f, 16);
+    REQUIRE(cone.faces.size() == 17);
+    auto cap = make_capsule(0.35f, 1.2f, 16, 8);
+    REQUIRE(cap.faces.size() > 64);
+
+    // 2. Selection Engine: Loop, Ring, Grow, Shrink, Invert, Convert
+    auto cube = HalfEdgeMesh::unit_cube(0.5f);
+    MeshSelection sel;
+    sel.faces.insert(cube.faces.keys()[0]);
+    grow_component_selection(cube, SelectionMode::Polygon, sel);
+    REQUIRE(sel.faces.size() >= 5);
+    invert_component_selection(cube, SelectionMode::Polygon, sel);
+    REQUIRE(sel.faces.size() <= 1);
+    select_all_components(cube, SelectionMode::Polygon, sel);
+    REQUIRE(sel.faces.size() == 6);
+    convert_component_selection(cube, SelectionMode::Polygon, SelectionMode::Edge, sel);
+    REQUIRE(sel.edges.size() == 12);
+    convert_component_selection(cube, SelectionMode::Edge, SelectionMode::Vertex, sel);
+    REQUIRE(sel.vertices.size() == 8);
+
+    // 3. Modeling ops: Extrude, Inset, Edge Bevel, Loop Slice, Planar Slice, Catmull-Clark Sub-D
+    MeshSelection f1;
+    f1.faces.insert(cube.faces.keys()[0]);
+    auto ext = op_extrude_polygons(cube, f1, 0.3f, true);
+    REQUIRE(ext.modified && ext.mesh.faces.size() == 10);
+
+    auto ins = op_inset_polygons(cube, f1, 0.1f, true);
+    REQUIRE(ins.modified && ins.mesh.faces.size() == 10);
+
+    MeshSelection e1;
+    e1.edges.insert(cube.edges.keys()[0]);
+    auto bev = op_bevel_edges(cube, e1, 0.08f, 2);
+    REQUIRE(bev.modified && bev.mesh.faces.size() > cube.faces.size());
+
+    auto ls = op_loop_slice(cube, e1, 2, 0.0f);
+    REQUIRE(ls.modified && ls.mesh.faces.size() > cube.faces.size());
+
+    auto ps = op_planar_slice(cube, Plane::world_xz());
+    REQUIRE(ps.modified && ps.mesh.faces.size() > cube.faces.size());
+
+    auto subd = op_subdivide_catmull_clark(cube, 2, false);
+    REQUIRE(subd.modified && subd.mesh.faces.size() == 6 * 16);
+
+    // 4. Deformers & Mirror
+    ToolPipe pipe;
+    MeshSelection all_sel;
+    auto bent = op_deform_bend(subd.mesh, all_sel, pipe, 45.0f, 1);
+    REQUIRE(bent.modified);
+    auto sm = op_deform_smooth(subd.mesh, all_sel, pipe, 2, 0.4f);
+    REQUIRE(sm.modified);
+    auto mir_weld = op_mirror_mesh(cube, 0, true, 0.5f);
+    REQUIRE(mir_weld.modified && mir_weld.mesh.faces.size() == 10 && !mir_weld.mesh.validate().has_value());
+    auto mir_sep = op_mirror_mesh(cube, 0, false, 1.0f);
+    REQUIRE(mir_sep.modified && mir_sep.mesh.faces.size() == 12);
+    return 0;
+}
+
 int main() {
     if (test_math() != 0) return 1;
     std::cout << "[PASS] math\n";
@@ -228,6 +288,8 @@ int main() {
     std::cout << "[PASS] mesh + dirty_chunks\n";
     if (test_bvh_and_ops() != 0) return 1;
     std::cout << "[PASS] bvh + ops + undo\n";
+    if (test_phase2_modeling_and_selection() != 0) return 1;
+    std::cout << "[PASS] phase2_modeling + selection + catmull_clark\n";
     if (test_io_and_async() != 0) return 1;
     std::cout << "[PASS] io (OBJ/STL/GLB/async)\n";
     if (test_gpu_backend(GraphicsBackend::Vulkan, "Vulkan") != 0) return 1;

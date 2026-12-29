@@ -99,16 +99,16 @@ jobs:
             TAG_NAME="${INPUT_TAG}"
           fi
           NOTES=$(printf '%s\n' \
-            "MatCAD ${TAG_NAME} — Pre-Phase 2 Performance Upgrade & Foundry Modo / Maya Studio Polish (Windows .exe)." \
+            "MatCAD ${TAG_NAME} — Phase 2 Complete: Interactive 3D Transform Gizmos, Full Selection Toolset, and C++20 Direct-Modeling Suite (Windows .exe)." \
             "" \
             "### Download" \
             "- **MatCAD.exe** — Standalone Windows x86_64 executable (Qt 6.10.3 + C++20 + Vulkan 1.3 primary & DirectX 12 option; no Python install required)" \
             "" \
-            "### Highlights in ${TAG_NAME}" \
-            "- **Maximum-Performance Engine**: Mesh buffers upgraded to DEVICE_LOCAL (Vulkan) / DEFAULT (DirectX 12) VRAM with batched staging DMA uploads, O(1) flat-vector triangulation, multi-threaded parallel LinearBVH, zero-copy pybind11 memoryview, and 120Hz-capable render pacing." \
-            "- **Single / Dual / Quad Viewports**: Per-viewport Modo header panel for independent View Camera (Perspective / Top / Bottom / Front / Back / Right / Left orthographic) and Shading style sharing one GPU VRAM mesh pool." \
-            "- **Modo Preferences Dialog (Help -> Preferences..., Ctrl+,)**: Centralized GPU API selection, Finite vs Infinite Workplane Grid settings, 3 UI themes (Modo Charcoal, Autodesk Maya Dark, Modo Classic Blue), and 5 Viewport backdrop themes." \
-            "- **UI Polish**: Equal-width edge-to-edge left tool tabs, crisp toolset group boundaries under every tab, independent Show/Hide toggles for Command History & Python Script, and a custom startup splash screen.")
+            "### Highlights in ${TAG_NAME} (Phase 2 Complete)" \
+            "- **Interactive 3D Transform Gizmos (Q/W/E/R/Y/T):** Live Move (W), Rotate (E), Scale (R), Combined Move+Rotate+Scale (Y), and Element Move (T) gizmos working seamlessly across **Vertices, Edges, Polygons, and Items** with Action Centers, Falloffs, Grid Snapping, live numeric drag HUD, and unified Undo/Redo." \
+            "- **Complete Selection Toolset & Standard Shortcuts:** Click pick, Marquee Box Select (LMB drag; Shift=Add, Ctrl=Subtract), Select All (Ctrl+A), Invert ([), Loop (L), Ring (Alt+L), Grow/Shrink (Shift+Up/Down), Connected (]), Between (Shift+G), Boundary, Mode Conversion (Alt+1/2/3), and Saved Selection Sets." \
+            "- **Full C++20 Direct-Modeling Suite:** Cone/Capsule/Pen primitives, Extrude (X), Edge Extend (Z), Thicken, Inset, Context-Sensitive Vertex/Edge/Polygon Bevel (B), Loop Slice (Alt+C), Planar/Axis/Edge Slice, Edge Slide, Spin Quads (V), Bridge, Collapse, Remove/Dissolve (Backspace), Split, Flip/Align, Triple, Spikey, Merge/Join/Cleanup, Mirror (Shift+V), GPU Instance Clone, Grid/Radial Array, Radial Sweep, Push/Smooth/Bend/Twist/Taper/Vortex/Magnet deformers, and Catmull-Clark Sub-D (D / Tab preview / Shift+W Edge Crease)." \
+            "- **Workflow Polish:** Dynamic Workplane alignment & saving, Tool Pipe Presets, Modo Radial Pie Menu (Ctrl+Space), Item Rotation Channel Box, and Modo/Maya Keymap Profile.")
 
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/MatCAD.exe --repo "${GITHUB_REPOSITORY}" --clobber

@@ -20,6 +20,14 @@ Quat Quat::from_rotation_z(float angle) {
     return {0.0f, 0.0f, std::sin(h), std::cos(h)};
 }
 
+Quat Quat::from_axis_angle(const Vec3& axis, float angle) {
+    Vec3 n = axis.normalized();
+    if (n.length_squared() <= 1.0e-8f) return identity();
+    float h = angle * 0.5f;
+    float s = std::sin(h);
+    return Quat{n.x * s, n.y * s, n.z * s, std::cos(h)}.normalized();
+}
+
 Quat Quat::from_euler_xyz(float rx, float ry, float rz) {
     return (from_rotation_x(rx) * from_rotation_y(ry) * from_rotation_z(rz)).normalized();
 }
@@ -28,6 +36,36 @@ Quat Quat::normalized() const {
     float len = std::sqrt(x * x + y * y + z * z + w * w);
     if (len <= 1.0e-8f) return identity();
     return {x / len, y / len, z / len, w / len};
+}
+
+Vec3 Quat::rotate_vec3(const Vec3& v) const {
+    Vec3 qv{x, y, z};
+    Vec3 t = qv.cross(v) * 2.0f;
+    return v + t * w + qv.cross(t);
+}
+
+Vec3 Quat::to_euler_xyz() const {
+    Quat q = normalized();
+    // Matches from_euler_xyz = Rx * Ry * Rz
+    float m02 = 2.0f * (q.x * q.z + q.w * q.y);
+    float m12 = 2.0f * (q.y * q.z - q.w * q.x);
+    float m22 = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+    float m01 = 2.0f * (q.x * q.y - q.w * q.z);
+    float m00 = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+    float m21 = 2.0f * (q.y * q.z + q.w * q.x);
+    float m11 = 1.0f - 2.0f * (q.x * q.x + q.z * q.z);
+
+    float ry = std::asin(std::clamp(m02, -1.0f, 1.0f));
+    float rx = 0.0f;
+    float rz = 0.0f;
+    if (std::abs(m02) < 0.99999f) {
+        rx = std::atan2(-m12, m22);
+        rz = std::atan2(-m01, m00);
+    } else {
+        rx = std::atan2(m21, m11);
+        rz = 0.0f;
+    }
+    return {rx, ry, rz};
 }
 
 Quat Quat::operator*(const Quat& q) const {
@@ -43,6 +81,10 @@ Mat4 Mat4::from_translation(const Vec3& t) {
     Mat4 m = identity();
     m.cols[3] = {t.x, t.y, t.z, 1.0f};
     return m;
+}
+
+Mat4 Mat4::from_axis_angle(const Vec3& axis, float angle) {
+    return from_scale_rotation_translation(Vec3::one(), Quat::from_axis_angle(axis, angle), Vec3::zero());
 }
 
 Mat4 Mat4::from_scale_rotation_translation(const Vec3& s, const Quat& r_in, const Vec3& t) {

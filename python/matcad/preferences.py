@@ -61,6 +61,7 @@ class AppSettings:
     high_refresh: bool = True  # 8ms (120Hz capable) vs 16ms (60Hz)
     orbit_sensitivity: float = 1.0
     zoom_sensitivity: float = 1.0
+    keymap_profile: str = "modo_maya"  # "modo_maya" | "maya" | "modo"
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -110,6 +111,7 @@ class AppSettings:
             high_refresh=_bool("perf/high_refresh", defaults.high_refresh),
             orbit_sensitivity=_float("input/orbit_sensitivity", defaults.orbit_sensitivity),
             zoom_sensitivity=_float("input/zoom_sensitivity", defaults.zoom_sensitivity),
+            keymap_profile=_str("input/keymap_profile", defaults.keymap_profile),
         )
 
     def save(self) -> None:
@@ -133,6 +135,7 @@ class AppSettings:
         qs.setValue("perf/high_refresh", self.high_refresh)
         qs.setValue("input/orbit_sensitivity", self.orbit_sensitivity)
         qs.setValue("input/zoom_sensitivity", self.zoom_sensitivity)
+        qs.setValue("input/keymap_profile", self.keymap_profile)
         qs.sync()
 
     def copy(self) -> "AppSettings":
@@ -509,6 +512,12 @@ class PreferencesDialog(QDialog):
         self._spin_zoom.setSingleStep(0.1)
         self._spin_zoom.setDecimals(2)
         f_nav.addRow("Zoom Sensitivity:", self._spin_zoom)
+
+        self._keymap_combo = QComboBox()
+        self._keymap_combo.addItem("Modo + Maya Standard (Q/W/E/R/Y, 1/2/3/5, L, B, X, Tab)", "modo_maya")
+        self._keymap_combo.addItem("Foundry Modo Classic", "modo")
+        self._keymap_combo.addItem("Autodesk Maya Classic", "maya")
+        f_nav.addRow("Keymap Profile:", self._keymap_combo)
         lay.addWidget(g_nav)
 
         lay.addStretch()
@@ -546,6 +555,8 @@ class PreferencesDialog(QDialog):
         self._chk_high_refresh.setChecked(s.high_refresh)
         self._spin_orbit.setValue(s.orbit_sensitivity)
         self._spin_zoom.setValue(s.zoom_sensitivity)
+        km_idx = self._keymap_combo.findData(s.keymap_profile)
+        self._keymap_combo.setCurrentIndex(max(km_idx, 0))
 
     def collect_settings(self) -> AppSettings:
         return AppSettings(
@@ -568,6 +579,7 @@ class PreferencesDialog(QDialog):
             high_refresh=self._chk_high_refresh.isChecked(),
             orbit_sensitivity=float(self._spin_orbit.value()),
             zoom_sensitivity=float(self._spin_zoom.value()),
+            keymap_profile=str(self._keymap_combo.currentData() or "modo_maya"),
         )
 
     def _reset_defaults(self) -> None:

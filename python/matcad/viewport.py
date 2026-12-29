@@ -1,13 +1,24 @@
-"""Qt 6.10.3 Multi-Viewport Vulkan / DirectX 12 Pane & Canvas with Modo/Maya Navigation."""
+"""Qt 6.10.3 Multi-Viewport Vulkan / DirectX 12 Pane & Canvas with Interactive 3D Transform Gizmos & Marquee Box Select."""
 
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QWheelEvent
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
 
 
@@ -31,11 +42,28 @@ SHADING_OPTIONS: list[tuple[str, str]] = [
 ]
 
 
+def _dist_point_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-6:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _point_in_quad(px: float, py: float, pts: list[list[float]]) -> bool:
+    if len(pts) < 4:
+        return False
+    poly = QPolygonF([QPointF(p[0], p[1]) for p in pts])
+    return poly.containsPoint(QPointF(px, py), Qt.FillRule.OddEvenFill)
+
+
 class ViewportWidget(QWidget):
-    """Interactive 3D viewport canvas backed by MatCAD's shared-VRAM C++20 Vulkan / DX12 engine."""
+    """Interactive 3D viewport canvas with C++20 VRAM rendering, 3D Transform Gizmos, and Marquee Box Select."""
 
     stats_updated = Signal(dict)
     pick_completed = Signal(dict)
+    transform_changed = Signal(bool)  # True when committed, False during live drag
     files_dropped = Signal(list)
     log_message = Signal(str)
     activated = Signal(int)
@@ -51,19 +79,27 @@ class ViewportWidget(QWidget):
         self.setAcceptDrops(True)
 
         self._last_pos = QPointF()
-        self._drag_mode: str | None = None
+        self._press_pos = QPointF()
+        self._drag_mode: str | None = None  # "orbit" | "pan" | "zoom" | "gizmo" | "marquee"
+        self._hovered_gizmo_axis: str | None = None
+        self._active_gizmo_axis: str | None = None
+        self._gizmo_cache: dict[str, Any] = {}
+        self._marquee_start = QPointF()
+        self._marquee_cur = QPointF()
+        self._marquee_active = False
+
         self._dirty = True
         self._last_qimage: QImage | None = None
         self._last_stats: dict[str, Any] = {}
         self._last_pick_ms: float = 0.0
         self._smoothed_fps: float = 60.0
-        self._active_tool_label: str = "None (Select)"
+        self._active_tool_label: str = "Move (W)"
         self._orbit_sens: float = 1.0
         self._zoom_sens: float = 1.0
         self._compact_hud: bool = False
 
         self._frame_timer = QTimer(self)
-        self._frame_timer.setInterval(8)  # 120Hz capable when dirty; idle 0% CPU when clean
+        self._frame_timer.setInterval(8)  # 120Hz capable when dirty; 0% CPU when idle
         self._frame_timer.timeout.connect(self._tick)
         self._frame_timer.start()
 
@@ -103,8 +139,6 @@ class ViewportWidget(QWidget):
         self._smoothed_fps = self._smoothed_fps * 0.85 + inst_fps * 0.15
         stats["fps"] = self._smoothed_fps
 
-        # Copy out of the shared C++ readback buffer immediately so multi-viewport panes
-        # retain their own independent framebuffer without Python py::bytes allocation.
         img_view = QImage(rgba_mv, rw, rh, rw * 4, QImage.Format.Format_RGBA8888)
         self._last_qimage = img_view.copy()
         self._last_stats = stats
@@ -121,12 +155,110 @@ class ViewportWidget(QWidget):
         super().resizeEvent(event)
         self._dirty = True
 
+    def _screen_to_ndc(self, pos: QPointF) -> tuple[float, float, float]:
+        w = max(float(self.width()), 1.0)
+        h = max(float(self.height()), 1.0)
+        ndc_x = (pos.x() / w) * 2.0 - 1.0
+        ndc_y = 1.0 - (pos.y() / h) * 2.0
+        return ndc_x, ndc_y, w / h
+
+    def _hit_test_gizmo(self, pos: QPointF) -> str | None:
+        g = self._session.get_gizmo_screen_data(self._pane_id, float(self.width()), float(self.height()))
+        self._gizmo_cache = g
+        if not g.get("visible"):
+            return None
+
+        tool = g.get("tool", "none")
+        px, py = pos.x(), pos.y()
+        ox, oy = g["origin_px"]
+        xx, xy = g["x_px"]
+        yx, yy = g["y_px"]
+        zx, zy = g["z_px"]
+        sxx, sxy = g["sx_px"]
+        syx, syy = g["sy_px"]
+        szx, szy = g["sz_px"]
+
+        # 1. Center handle first
+        if math.hypot(px - ox, py - oy) <= 11.0:
+            if tool in ("scale", "combined"):
+                return "scale_uniform"
+            if tool == "move":
+                return "move_free"
+            if tool == "rotate":
+                return "rotate_screen"
+
+        # 2. Scale cube tips (in Scale or Combined mode)
+        if tool in ("scale", "combined"):
+            for name, tx, ty in [("scale_x", sxx, sxy), ("scale_y", syx, syy), ("scale_z", szx, szy)]:
+                if math.hypot(px - tx, py - ty) <= 11.0:
+                    return name
+            if tool == "scale":
+                for name, tx, ty in [("scale_x", sxx, sxy), ("scale_y", syx, syy), ("scale_z", szx, szy)]:
+                    if _dist_point_segment(px, py, ox, oy, tx, ty) <= 8.5:
+                        return name
+
+        # 3. Planar Move squares (Move or Combined)
+        if tool in ("move", "combined"):
+            for name, qkey in [("move_xy", "xy_quad"), ("move_yz", "yz_quad"), ("move_xz", "xz_quad")]:
+                if _point_in_quad(px, py, g.get(qkey, [])):
+                    return name
+
+        # 4. Move axis shafts + arrowheads (Move or Combined)
+        if tool in ("move", "combined"):
+            best_m = None
+            best_d = 9.5
+            for name, tx, ty in [("move_x", xx, xy), ("move_y", yx, yy), ("move_z", zx, zy)]:
+                d = _dist_point_segment(px, py, ox, oy, tx, ty)
+                if d < best_d:
+                    best_d = d
+                    best_m = name
+            if best_m:
+                return best_m
+
+        # 5. Rotation rings (Rotate or Combined)
+        if tool in ("rotate", "combined"):
+            best_r = None
+            best_d = 8.5
+            for name, rkey in [("rotate_x", "rot_x_pts"), ("rotate_y", "rot_y_pts"), ("rotate_z", "rot_z_pts")]:
+                pts = g.get(rkey, [])
+                for i in range(len(pts) - 1):
+                    d = _dist_point_segment(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+                    if d < best_d:
+                        best_d = d
+                        best_r = name
+            if best_r:
+                return best_r
+
+        return None
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._drag_mode == "gizmo":
+            self._session.end_gizmo_drag(False)
+            self._drag_mode = None
+            self._active_gizmo_axis = None
+            self.transform_changed.emit(True)
+            self._dirty = True
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
         self.activated.emit(self._pane_id)
         self._last_pos = event.position()
+        self._press_pos = event.position()
         mods = event.modifiers()
         btn = event.button()
+
+        # Cancel active gizmo drag on RMB click
+        if btn == Qt.MouseButton.RightButton and self._drag_mode == "gizmo":
+            self._session.end_gizmo_drag(False)
+            self._drag_mode = None
+            self._active_gizmo_axis = None
+            self.transform_changed.emit(True)
+            self._dirty = True
+            event.accept()
+            return
 
         # Modo & Maya Alt+Mouse navigation
         if mods & Qt.KeyboardModifier.AltModifier:
@@ -146,18 +278,34 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
-        # LMB click -> C++ BLAS/TLAS ray pick (Shift+LMB additive)
         if btn == Qt.MouseButton.LeftButton:
-            w = max(float(self.width()), 1.0)
-            h = max(float(self.height()), 1.0)
-            ndc_x = (event.position().x() / w) * 2.0 - 1.0
-            ndc_y = 1.0 - (event.position().y() / h) * 2.0
-            aspect = w / h
-            additive = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-            res = self._session.pane_pick_at(self._pane_id, ndc_x, ndc_y, aspect, additive)
-            self._last_pick_ms = float(res.get("pick_ms", 0.0))
-            self._dirty = True
-            self.pick_completed.emit(res)
+            ndc_x, ndc_y, aspect = self._screen_to_ndc(event.position())
+
+            # 1. Element Move (T): grab & drag component directly under cursor
+            if self._session.get_transform_tool() == "element_move":
+                if self._session.begin_element_move(self._pane_id, ndc_x, ndc_y, aspect):
+                    self._drag_mode = "gizmo"
+                    self._active_gizmo_axis = "move_free"
+                    self.pick_completed.emit({"hit": True})
+                    self._dirty = True
+                    event.accept()
+                    return
+
+            # 2. Check 3D Transform Gizmo Handle hit first!
+            hit_axis = self._hit_test_gizmo(event.position())
+            if hit_axis is not None:
+                if self._session.begin_gizmo_drag(self._pane_id, hit_axis, ndc_x, ndc_y, aspect):
+                    self._drag_mode = "gizmo"
+                    self._active_gizmo_axis = hit_axis
+                    self.update()
+                    event.accept()
+                    return
+
+            # 3. Otherwise arm Marquee Box Select (becomes click-pick if released without dragging >4px)
+            self._drag_mode = "marquee"
+            self._marquee_start = event.position()
+            self._marquee_cur = event.position()
+            self._marquee_active = False
             event.accept()
             return
 
@@ -168,6 +316,23 @@ class ViewportWidget(QWidget):
         dx = pos.x() - self._last_pos.x()
         dy = pos.y() - self._last_pos.y()
         self._last_pos = pos
+
+        if self._drag_mode == "gizmo":
+            ndc_x, ndc_y, aspect = self._screen_to_ndc(pos)
+            snap_override = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self._session.update_gizmo_drag(self._pane_id, ndc_x, ndc_y, aspect, snap_override)
+            self._dirty = True
+            self.transform_changed.emit(False)
+            event.accept()
+            return
+
+        if self._drag_mode == "marquee":
+            self._marquee_cur = pos
+            if math.hypot(pos.x() - self._marquee_start.x(), pos.y() - self._marquee_start.y()) >= 5.0:
+                self._marquee_active = True
+            self.update()
+            event.accept()
+            return
 
         if self._drag_mode == "orbit":
             prev_view = self._session.get_pane_view(self._pane_id)
@@ -190,9 +355,55 @@ class ViewportWidget(QWidget):
             self._dirty = True
             event.accept()
             return
+
+        # Hover gizmo feedback (lightweight overlay repaint only — zero GPU cost!)
+        if self._drag_mode is None:
+            hov = self._hit_test_gizmo(pos)
+            if hov != self._hovered_gizmo_axis:
+                self._hovered_gizmo_axis = hov
+                self.setCursor(Qt.CursorShape.OpenHandCursor if hov else Qt.CursorShape.ArrowCursor)
+                self.update()
+
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        mods = event.modifiers()
+        if self._drag_mode == "gizmo":
+            self._session.end_gizmo_drag(True)
+            self._drag_mode = None
+            self._active_gizmo_axis = None
+            self.transform_changed.emit(True)
+            self._dirty = True
+            event.accept()
+            return
+
+        if self._drag_mode == "marquee":
+            self._drag_mode = None
+            if self._marquee_active:
+                self._marquee_active = False
+                nx0, ny0, aspect = self._screen_to_ndc(self._marquee_start)
+                nx1, ny1, _ = self._screen_to_ndc(event.position())
+                op = "replace"
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    op = "add"
+                elif mods & Qt.KeyboardModifier.ControlModifier:
+                    op = "subtract"
+                res = self._session.box_select(self._pane_id, nx0, ny0, nx1, ny1, aspect, op)
+                res["box_select"] = True
+                self._dirty = True
+                self.pick_completed.emit(res)
+            else:
+                # Single LMB click -> C++ BLAS/TLAS ray pick (Shift+LMB additive)
+                ndc_x, ndc_y, aspect = self._screen_to_ndc(event.position())
+                additive = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                res = self._session.pane_pick_at(self._pane_id, ndc_x, ndc_y, aspect, additive)
+                self._last_pick_ms = float(res.get("pick_ms", 0.0))
+                self._dirty = True
+                self.pick_completed.emit(res)
+            self.update()
+            event.accept()
+            return
+
         self._drag_mode = None
         super().mouseReleaseEvent(event)
 
@@ -234,11 +445,159 @@ class ViewportWidget(QWidget):
         else:
             painter.fillRect(self.rect(), QColor(36, 39, 45))
 
+        self._draw_transform_gizmo(painter)
+        self._draw_marquee_rect(painter)
         self._draw_modo_maya_hud(painter)
         painter.end()
 
+    # ------------------------------------------------------------------
+    # Crisp 3D-Projected Move / Rotate / Scale / Combined Gizmo Overlay
+    # ------------------------------------------------------------------
+    def _draw_transform_gizmo(self, painter: QPainter) -> None:
+        g = self._session.get_gizmo_screen_data(self._pane_id, float(self.width()), float(self.height()))
+        self._gizmo_cache = g
+        if not g.get("visible"):
+            return
+
+        tool = g.get("tool", "none")
+        hot = self._active_gizmo_axis or self._hovered_gizmo_axis
+
+        col_x = QColor(236, 74, 68)
+        col_y = QColor(92, 212, 92)
+        col_z = QColor(72, 146, 245)
+        col_hot = QColor(255, 214, 72)
+        col_center = QColor(115, 224, 242)
+
+        ox, oy = g["origin_px"]
+        xx, xy = g["x_px"]
+        yx, yy = g["y_px"]
+        zx, zy = g["z_px"]
+        sxx, sxy = g["sx_px"]
+        syx, syy = g["sy_px"]
+        szx, szy = g["sz_px"]
+
+        # 1. Rotation Rings (Rotate or Combined)
+        if tool in ("rotate", "combined"):
+            for ax_name, rkey, base_col in [
+                ("rotate_x", "rot_x_pts", col_x),
+                ("rotate_y", "rot_y_pts", col_y),
+                ("rotate_z", "rot_z_pts", col_z),
+            ]:
+                pts = g.get(rkey, [])
+                if len(pts) < 2:
+                    continue
+                is_hot = hot == ax_name
+                c = col_hot if is_hot else base_col
+                pen = QPen(c, 2.8 if is_hot else 1.8)
+                painter.setPen(pen)
+                poly = QPolygonF([QPointF(p[0], p[1]) for p in pts])
+                painter.drawPolyline(poly)
+
+        # 2. Planar Move Squares (Move or Combined)
+        if tool in ("move", "combined"):
+            for ax_name, qkey, base_col in [
+                ("move_xy", "xy_quad", col_z),
+                ("move_yz", "yz_quad", col_x),
+                ("move_xz", "xz_quad", col_y),
+            ]:
+                pts = g.get(qkey, [])
+                if len(pts) < 4:
+                    continue
+                is_hot = hot == ax_name
+                c = col_hot if is_hot else base_col
+                fill = QColor(c.red(), c.green(), c.blue(), 120 if is_hot else 56)
+                painter.setPen(QPen(c, 1.5 if is_hot else 1.0))
+                painter.setBrush(fill)
+                painter.drawPolygon(QPolygonF([QPointF(p[0], p[1]) for p in pts]))
+
+        # 3. Move Arrow Shafts + Filled Arrowheads (Move or Combined)
+        if tool in ("move", "combined"):
+            for ax_name, tx, ty, base_col, lbl in [
+                ("move_x", xx, xy, col_x, "X"),
+                ("move_y", yx, yy, col_y, "Y"),
+                ("move_z", zx, zy, col_z, "Z"),
+            ]:
+                is_hot = hot == ax_name
+                c = col_hot if is_hot else base_col
+                painter.setPen(QPen(c, 3.0 if is_hot else 2.2))
+                painter.drawLine(QPointF(ox, oy), QPointF(tx, ty))
+
+                # Filled arrowhead cone
+                vx, vy = tx - ox, ty - oy
+                ln = math.hypot(vx, vy)
+                if ln > 10.0:
+                    ux, uy = vx / ln, vy / ln
+                    px_v, py_v = -uy, ux
+                    tip = QPointF(tx + ux * 4.0, ty + uy * 4.0)
+                    b1 = QPointF(tx - ux * 10.0 + px_v * 4.5, ty - uy * 10.0 + py_v * 4.5)
+                    b2 = QPointF(tx - ux * 10.0 - px_v * 4.5, ty - uy * 10.0 - py_v * 4.5)
+                    painter.setBrush(c)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawPolygon(QPolygonF([tip, b1, b2]))
+                    if tool == "move":
+                        af = QFont("Segoe UI", 8)
+                        af.setBold(True)
+                        painter.setFont(af)
+                        painter.setPen(c)
+                        painter.drawText(QPointF(tx + ux * 8.0 - 3.0, ty + uy * 8.0 + 4.0), lbl)
+
+        # 4. Scale Bars & Cube Tips (Scale or Combined)
+        if tool in ("scale", "combined"):
+            for ax_name, tx, ty, base_col in [
+                ("scale_x", sxx, sxy, col_x),
+                ("scale_y", syx, syy, col_y),
+                ("scale_z", szx, szy, col_z),
+            ]:
+                is_hot = hot == ax_name
+                c = col_hot if is_hot else base_col
+                if tool == "scale":
+                    painter.setPen(QPen(c, 3.0 if is_hot else 2.1))
+                    painter.drawLine(QPointF(ox, oy), QPointF(tx, ty))
+                half = 5.0 if is_hot else 4.0
+                painter.setPen(QPen(QColor(20, 22, 26), 1.0))
+                painter.setBrush(c)
+                painter.drawRect(QRectF(tx - half, ty - half, half * 2.0, half * 2.0))
+
+        # 5. Center Handle (Free Move / Uniform Scale / Screen Rotate)
+        center_hot = hot in ("move_free", "scale_uniform", "rotate_screen")
+        cc = col_hot if center_hot else (col_center if tool in ("scale", "combined") else QColor(235, 238, 245))
+        painter.setPen(QPen(QColor(22, 24, 28), 1.4))
+        painter.setBrush(cc)
+        if tool in ("scale", "combined"):
+            r = 5.5 if center_hot else 4.5
+            painter.drawRect(QRectF(ox - r, oy - r, r * 2.0, r * 2.0))
+        else:
+            r = 6.0 if center_hot else 4.8
+            painter.drawEllipse(QPointF(ox, oy), r, r)
+
+        # 6. Live Numeric Drag Readout Badge
+        readout = g.get("drag_readout", "")
+        if g.get("dragging") and readout:
+            rf = QFont("JetBrains Mono", 9)
+            rf.setBold(True)
+            painter.setFont(rf)
+            fm = painter.fontMetrics()
+            rw = fm.horizontalAdvance(readout) + 14
+            rh = fm.height() + 8
+            bx = max(8.0, min(ox + 16.0, self.width() - rw - 8.0))
+            by = max(8.0, min(oy - rh - 16.0, self.height() - rh - 8.0))
+            box = QRectF(bx, by, rw, rh)
+            painter.setPen(QPen(QColor(245, 148, 56), 1.2))
+            painter.setBrush(QColor(20, 22, 28, 225))
+            painter.drawRoundedRect(box, 3.0, 3.0)
+            painter.setPen(QColor(255, 232, 180))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, readout)
+
+    def _draw_marquee_rect(self, painter: QPainter) -> None:
+        if not self._marquee_active:
+            return
+        rect = QRectF(self._marquee_start, self._marquee_cur).normalized()
+        pen = QPen(QColor(245, 148, 56, 230), 1.3, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(QColor(240, 130, 30, 38))
+        painter.drawRect(rect)
+
     def _draw_modo_maya_hud(self, painter: QPainter) -> None:
-        # Minimal Maya/Modo bottom-left XYZ orientation triad
         ox, oy = 26, self.height() - 26
         axis_font = QFont("Segoe UI", 7.5)
         axis_font.setBold(True)
@@ -258,7 +617,6 @@ class ViewportWidget(QWidget):
             painter.setPen(QColor(180, 188, 200, 215))
             painter.drawText(58, self.height() - 10, f"Tool: {self._active_tool_label}")
 
-        # Authentic Modo bottom-right minimal GL Telemetry readout
         s = self._last_stats
         if s and self.width() >= 260:
             if self._compact_hud or self.width() < 520:
@@ -271,7 +629,7 @@ class ViewportWidget(QWidget):
                 sel = self._session.selection_counts()
                 lines = [
                     f"GL: {s.get('triangles', 0):,} / {s.get('triangles_total', 0):,} tris  |  {s.get('draw_calls', 0)} draws  |  {s.get('visible_instances', 0)}/{s.get('total_instances', 0)} inst",
-                    f"{api}  |  {s.get('fps', 0.0):.1f} FPS ({s.get('frame_time_ms', 0.0):.1f} ms)  |  Sel: {sel['vertices']}v {sel['edges']}e {sel['faces']}f  |  Pick: {self._last_pick_ms:.2f} ms",
+                    f"{api}  |  {s.get('fps', 0.0):.1f} FPS ({s.get('frame_time_ms', 0.0):.1f} ms)  |  Sel: {sel['vertices']}v {sel['edges']}e {sel['faces']}f ({sel.get('items', 0)}i)  |  Pick: {self._last_pick_ms:.2f} ms",
                 ]
             hud_font = QFont("JetBrains Mono", 8.0)
             painter.setFont(hud_font)
@@ -318,7 +676,6 @@ class ViewportPane(QFrame):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # Compact 21px Per-Viewport Modo Header Panel (View + Shading + Grid + Fit + Max)
         bar = QFrame(self)
         bar.setObjectName("ViewportBar")
         bh = QHBoxLayout(bar)

@@ -2,6 +2,7 @@
 #include "matcad/io.hpp"
 #include "matcad/math.hpp"
 #include "matcad/mesh.hpp"
+#include "matcad/modeling.hpp"
 #include "matcad/ops.hpp"
 #include "matcad/scene.hpp"
 #include "matcad/viewport_renderer.hpp"
@@ -13,12 +14,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace py = pybind11;
@@ -76,6 +79,47 @@ SelectionMode parse_sel_mode(const std::string& name) {
     return SelectionMode::Polygon;
 }
 
+std::string sel_mode_to_str(SelectionMode m) {
+    switch (m) {
+        case SelectionMode::Vertex: return "vertex";
+        case SelectionMode::Edge: return "edge";
+        case SelectionMode::Polygon: return "polygon";
+        case SelectionMode::Item: return "item";
+    }
+    return "polygon";
+}
+
+SelectionOp parse_sel_op(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower == "add" || lower == "shift") return SelectionOp::Add;
+    if (lower == "subtract" || lower == "sub" || lower == "ctrl") return SelectionOp::Subtract;
+    return SelectionOp::Replace;
+}
+
+TransformToolMode parse_transform_tool(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower == "move" || lower == "translate") return TransformToolMode::Move;
+    if (lower == "rotate") return TransformToolMode::Rotate;
+    if (lower == "scale") return TransformToolMode::Scale;
+    if (lower == "combined" || lower == "transform") return TransformToolMode::Combined;
+    if (lower == "element_move" || lower == "element") return TransformToolMode::ElementMove;
+    return TransformToolMode::None;
+}
+
+std::string transform_tool_to_str(TransformToolMode t) {
+    switch (t) {
+        case TransformToolMode::Move: return "move";
+        case TransformToolMode::Rotate: return "rotate";
+        case TransformToolMode::Scale: return "scale";
+        case TransformToolMode::Combined: return "combined";
+        case TransformToolMode::ElementMove: return "element_move";
+        case TransformToolMode::None: return "none";
+    }
+    return "none";
+}
+
 ActionCenter parse_action_center(const std::string& name) {
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
@@ -93,7 +137,27 @@ FalloffKind parse_falloff_kind(const std::string& name) {
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
     if (lower == "linear") return FalloffKind::Linear;
     if (lower == "radial") return FalloffKind::Radial;
+    if (lower == "cylindrical") return FalloffKind::Cylindrical;
+    if (lower == "soft" || lower == "soft_select") return FalloffKind::SoftSelect;
     return FalloffKind::None;
+}
+
+SymmetryAxis parse_symmetry(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower == "x") return SymmetryAxis::X;
+    if (lower == "y") return SymmetryAxis::Y;
+    if (lower == "z") return SymmetryAxis::Z;
+    return SymmetryAxis::None;
+}
+
+SnapMode parse_snap(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower == "grid") return SnapMode::Grid;
+    if (lower == "vertex" || lower == "vert") return SnapMode::Vertex;
+    if (lower == "midpoint" || lower == "mid") return SnapMode::Midpoint;
+    return SnapMode::None;
 }
 
 CameraViewType parse_view_type(const std::string& name) {
@@ -121,10 +185,75 @@ std::string view_type_to_str(CameraViewType t) {
     return "perspective";
 }
 
+// Project a 3D world point to screen pixels [0..w] x [0..h] (top-left origin, Qt convention).
+std::optional<std::array<float, 2>> project_to_screen(
+    const Vec3& p, const Mat4& vp, float width, float height) {
+    Vec4 clip = vp * Vec4{p.x, p.y, p.z, 1.0f};
+    if (clip.w <= 1.0e-5f) return std::nullopt;
+    float nx = clip.x / clip.w;
+    float ny = clip.y / clip.w;
+    float sx = (nx * 0.5f + 0.5f) * width;
+    float sy = (0.5f - ny * 0.5f) * height;
+    return std::array<float, 2>{sx, sy};
+}
+
+// Closest parameter t on line (origin + t * dir) to a camera ray.
+float ray_closest_param_on_axis(const Ray& ray, const Vec3& axis_origin, const Vec3& axis_dir) {
+    Vec3 u = axis_dir.normalized();
+    Vec3 v = ray.direction.normalized();
+    Vec3 w0 = axis_origin - ray.origin;
+    float a = u.dot(u);
+    float b = u.dot(v);
+    float c = v.dot(v);
+    float d = u.dot(w0);
+    float e = v.dot(w0);
+    float denom = a * c - b * b;
+    if (std::abs(denom) < 1.0e-6f) return 0.0f;
+    return (b * e - c * d) / denom;
+}
+
+float param_float(const py::dict& d, const char* key, float def) {
+    if (!d.contains(key)) return def;
+    try { return py::cast<float>(d[key]); } catch (...) { return def; }
+}
+
+int param_int(const py::dict& d, const char* key, int def) {
+    if (!d.contains(key)) return def;
+    try { return py::cast<int>(d[key]); } catch (...) { return def; }
+}
+
+bool param_bool(const py::dict& d, const char* key, bool def) {
+    if (!d.contains(key)) return def;
+    try { return py::cast<bool>(d[key]); } catch (...) { return def; }
+}
+
 struct ViewportPaneState {
     OrbitCamera camera;
     ShadingMode shading = ShadingMode::Pbr;
     bool show_grid = true;
+};
+
+struct ActiveGizmoDrag {
+    bool active = false;
+    bool is_item_mode = false;
+    std::string axis_name;
+    GizmoFrame start_frame{};
+    Vec3 drag_axis_vec = Vec3::unit_x();
+    Plane drag_plane = Plane::world_xz();
+    float start_axis_t = 0.0f;
+    Vec3 start_plane_hit = Vec3::zero();
+    float start_angle = 0.0f;
+    Vec3 start_vec = Vec3::unit_x();
+    float start_ndc_x = 0.0f;
+    float start_ndc_y = 0.0f;
+
+    // Snapshots for drift-free drag & clean 1-step Undo / Esc cancel
+    MeshId mesh_id{};
+    Mat4 mesh_world = Mat4::identity();
+    Mat4 mesh_inv_world = Mat4::identity();
+    std::vector<std::pair<VertexId, Vec3>> base_vertices;
+    std::vector<std::pair<InstanceId, Transform>> base_instances;
+    std::string last_readout;
 };
 
 py::dict stats_to_dict(const RenderStats& s) {
@@ -188,10 +317,15 @@ public:
         preset_ = parse_preset(name);
         scene_ = Scene::from_preset(preset_);
         auto inst_keys = scene_.instances.keys();
+        selected_instances_.clear();
         selected_instance_ = inst_keys.empty() ? std::nullopt : std::optional<InstanceId>(inst_keys[0]);
+        if (selected_instance_) selected_instances_.insert(*selected_instance_);
         mesh_selection_.clear();
+        selection_sets_.clear();
+        subd_cages_.clear();
         undo_stack_.clear();
         blas_cache_.clear();
+        drag_.active = false;
         tlas_dirty_ = true;
         falloff_dirty_ = true;
         overlay_dirty_ = true;
@@ -236,6 +370,27 @@ public:
             mat.metallic = 0.0f;
             mat.roughness = 0.60f;
             xform.translation = {offset_x, 0.02f, 0.0f};
+        } else if (lower == "cone") {
+            mesh = make_cone(0.5f, 1.1f, 24);
+            label = "Cone";
+            mat.base_color = {0.72f, 0.62f, 0.46f, 1.0f};
+            mat.metallic = 0.15f;
+            mat.roughness = 0.38f;
+            xform.translation = {offset_x, 0.55f, 0.0f};
+        } else if (lower == "capsule") {
+            mesh = make_capsule(0.35f, 1.2f, 24, 8);
+            label = "Capsule";
+            mat.base_color = {0.42f, 0.66f, 0.58f, 1.0f};
+            mat.metallic = 0.25f;
+            mat.roughness = 0.32f;
+            xform.translation = {offset_x, 0.6f, 0.0f};
+        } else if (lower == "pen") {
+            mesh = make_pen_quad_strip({{-0.8f, 0.05f, 0.0f}, {0.0f, 0.05f, 0.4f}, {0.8f, 0.05f, 0.0f}}, 0.45f);
+            label = "Pen Strip";
+            mat.base_color = {0.66f, 0.68f, 0.74f, 1.0f};
+            mat.metallic = 0.05f;
+            mat.roughness = 0.48f;
+            xform.translation = {offset_x, 0.02f, 0.0f};
         } else {
             mesh = HalfEdgeMesh::unit_cube(0.5f);
             label = "Cube";
@@ -248,6 +403,8 @@ public:
         InstanceId id = scene_.add_primitive(label + "_" + std::to_string(scene_.instances.size() + 1),
                                              std::move(mesh), mat, xform);
         selected_instance_ = id;
+        selected_instances_.clear();
+        selected_instances_.insert(id);
         mesh_selection_.clear();
         tlas_dirty_ = true;
         falloff_dirty_ = true;
@@ -262,7 +419,8 @@ public:
             d["id"] = id.raw();
             d["name"] = inst.name;
             d["visible"] = inst.visible;
-            d["selected"] = selected_instance_.has_value() && (*selected_instance_ == id);
+            d["selected"] = selected_instances_.count(id) > 0 ||
+                            (selected_instance_.has_value() && (*selected_instance_ == id));
             if (const HalfEdgeMesh* m = scene_.meshes.get(inst.mesh)) {
                 d["verts"] = m->vertices.size();
                 d["edges"] = m->edges.size();
@@ -272,6 +430,8 @@ public:
                 d["verts"] = 0; d["edges"] = 0; d["faces"] = 0; d["tris"] = 0;
             }
             d["position"] = inst.transform.translation.to_array();
+            Vec3 eul = inst.transform.rotation.to_euler_xyz();
+            d["rotation_deg"] = std::array<float, 3>{to_degrees(eul.x), to_degrees(eul.y), to_degrees(eul.z)};
             d["scale"] = inst.transform.scale.to_array();
             if (const PbrMaterial* mat = scene_.materials.get(inst.material)) {
                 d["base_color"] = mat->base_color;
@@ -288,15 +448,18 @@ public:
         return std::nullopt;
     }
 
-    void select_item(uint64_t raw_id) {
+    void select_item(uint64_t raw_id, bool additive = false) {
         InstanceId id = InstanceId::from_raw(raw_id);
-        if (scene_.instances.contains(id)) {
-            if (!selected_instance_ || *selected_instance_ != id) {
-                selected_instance_ = id;
-                mesh_selection_.clear();
-                falloff_dirty_ = true;
-                overlay_dirty_ = true;
-            }
+        if (!scene_.instances.contains(id)) return;
+        if (!additive) {
+            selected_instances_.clear();
+        }
+        selected_instances_.insert(id);
+        if (!selected_instance_ || *selected_instance_ != id) {
+            selected_instance_ = id;
+            mesh_selection_.clear();
+            falloff_dirty_ = true;
+            overlay_dirty_ = true;
         }
     }
 
@@ -310,6 +473,16 @@ public:
     void set_item_position(uint64_t raw_id, float x, float y, float z) {
         if (SceneInstance* inst = scene_.instances.get(InstanceId::from_raw(raw_id))) {
             inst->transform.translation = {x, y, z};
+            tlas_dirty_ = true;
+            falloff_dirty_ = true;
+            overlay_dirty_ = true;
+        }
+    }
+
+    void set_item_rotation(uint64_t raw_id, float rx_deg, float ry_deg, float rz_deg) {
+        if (SceneInstance* inst = scene_.instances.get(InstanceId::from_raw(raw_id))) {
+            inst->transform.rotation = Quat::from_euler_xyz(
+                to_radians(rx_deg), to_radians(ry_deg), to_radians(rz_deg));
             tlas_dirty_ = true;
             falloff_dirty_ = true;
             overlay_dirty_ = true;
@@ -335,14 +508,15 @@ public:
         }
     }
 
+    // ------------------------------------------------------------------
+    // Multi-Viewport Camera, Shading & Grid Controls
+    // ------------------------------------------------------------------
     ViewportPaneState& pane_ref(int pane_id) {
-        size_t idx = static_cast<size_t>(std::clamp(pane_id, 0, 3));
-        return panes_[idx];
+        return panes_[static_cast<size_t>(std::clamp(pane_id, 0, 3))];
     }
 
     const ViewportPaneState& pane_ref(int pane_id) const {
-        size_t idx = static_cast<size_t>(std::clamp(pane_id, 0, 3));
-        return panes_[idx];
+        return panes_[static_cast<size_t>(std::clamp(pane_id, 0, 3))];
     }
 
     void camera_orbit(float dx, float dy) { pane_camera_orbit(0, dx, dy); }
@@ -489,9 +663,24 @@ public:
         return {render_cfg_.bg_color[0], render_cfg_.bg_color[1], render_cfg_.bg_color[2]};
     }
 
+    // ------------------------------------------------------------------
+    // Tool Pipe: Selection Mode, Transform Tool, Action Center, Falloff, Symmetry, Snap, Workplane
+    // ------------------------------------------------------------------
     void set_selection_mode(const std::string& mode) {
         tool_pipe_.selection_mode = parse_sel_mode(mode);
         overlay_dirty_ = true;
+    }
+
+    std::string get_selection_mode() const {
+        return sel_mode_to_str(tool_pipe_.selection_mode);
+    }
+
+    void set_transform_tool(const std::string& tool) {
+        transform_tool_ = parse_transform_tool(tool);
+    }
+
+    std::string get_transform_tool() const {
+        return transform_tool_to_str(transform_tool_);
     }
 
     void set_action_center(const std::string& center) {
@@ -504,8 +693,87 @@ public:
         falloff_dirty_ = true;
     }
 
+    void set_symmetry(const std::string& axis) {
+        tool_pipe_.symmetry_axis = parse_symmetry(axis);
+        tool_pipe_.symmetry_x = (tool_pipe_.symmetry_axis == SymmetryAxis::X);
+    }
+
+    void set_snapping(const std::string& mode, float step = 0.25f) {
+        tool_pipe_.snap_mode = parse_snap(mode);
+        tool_pipe_.snap_step = std::clamp(step, 0.01f, 10.0f);
+    }
+
+    std::string align_workplane_to_selection() {
+        GizmoFrame gf = compute_gizmo_frame(scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+        if (!gf.visible) return "No selection to align Workplane";
+        Vec3 n = gf.axis_y;
+        if (selected_instance_ && !mesh_selection_.faces.empty()) {
+            if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
+                if (const HalfEdgeMesh* m = scene_.meshes.get(inst->mesh)) {
+                    Mat4 w = inst->transform.to_matrix();
+                    Vec3 avg = Vec3::zero();
+                    for (FaceId fid : mesh_selection_.faces) avg += w.transform_vector3(m->face_normal(fid)).normalized();
+                    if (avg.length_squared() > 1.0e-4f) n = avg.normalized();
+                }
+            }
+        }
+        if (auto pl = Plane::from_origin_normal(gf.origin, n)) {
+            tool_pipe_.workplane = *pl;
+            scene_.workplane = *pl;
+            return "Workplane aligned to selection";
+        }
+        return "Failed to align Workplane";
+    }
+
+    std::string align_workplane_to_view(int pane_id) {
+        const auto& cam = pane_ref(pane_id).camera;
+        Vec3 n = (cam.eye() - cam.target).normalized();
+        if (auto pl = Plane::from_origin_normal(cam.target, n)) {
+            tool_pipe_.workplane = *pl;
+            scene_.workplane = *pl;
+            return "Workplane aligned to viewport camera";
+        }
+        return "Failed to align Workplane";
+    }
+
+    void reset_workplane() {
+        tool_pipe_.workplane = Plane::world_xz();
+        scene_.workplane = Plane::world_xz();
+    }
+
+    void save_workplane(const std::string& name) {
+        if (name.empty()) return;
+        for (auto& [k, pl] : scene_.saved_workplanes) {
+            if (k == name) { pl = tool_pipe_.workplane; return; }
+        }
+        scene_.saved_workplanes.emplace_back(name, tool_pipe_.workplane);
+    }
+
+    bool restore_workplane(const std::string& name) {
+        for (const auto& [k, pl] : scene_.saved_workplanes) {
+            if (k == name) {
+                tool_pipe_.workplane = pl;
+                scene_.workplane = pl;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    py::list list_workplanes() const {
+        py::list out;
+        for (const auto& [k, _] : scene_.saved_workplanes) out.append(k);
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2 Selection Toolset (Pick, Box, All, Invert, Grow, Shrink, Loop, Ring, Path, Boundary, Convert, Sets)
+    // ------------------------------------------------------------------
     void clear_component_selection() {
         mesh_selection_.clear();
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            selected_instances_.clear();
+        }
         overlay_dirty_ = true;
     }
 
@@ -514,7 +782,181 @@ public:
         d["vertices"] = mesh_selection_.vertices.size();
         d["edges"] = mesh_selection_.edges.size();
         d["faces"] = mesh_selection_.faces.size();
+        d["items"] = selected_instances_.size();
         return d;
+    }
+
+    py::dict select_all() {
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            selected_instances_.clear();
+            for (InstanceId id : scene_.instances.keys()) selected_instances_.insert(id);
+            if (!selected_instances_.empty() && !selected_instance_) {
+                selected_instance_ = *selected_instances_.begin();
+            }
+        } else if (const HalfEdgeMesh* m = active_mesh()) {
+            select_all_components(*m, tool_pipe_.selection_mode, mesh_selection_);
+        }
+        overlay_dirty_ = true;
+        return selection_counts();
+    }
+
+    py::dict invert_selection() {
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            std::unordered_set<InstanceId> next;
+            for (InstanceId id : scene_.instances.keys()) {
+                if (!selected_instances_.count(id)) next.insert(id);
+            }
+            selected_instances_ = std::move(next);
+            selected_instance_ = selected_instances_.empty() ? std::nullopt : std::optional<InstanceId>(*selected_instances_.begin());
+        } else if (const HalfEdgeMesh* m = active_mesh()) {
+            invert_component_selection(*m, tool_pipe_.selection_mode, mesh_selection_);
+        }
+        overlay_dirty_ = true;
+        return selection_counts();
+    }
+
+    py::dict grow_selection() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            grow_component_selection(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict shrink_selection() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            shrink_component_selection(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict select_connected() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            select_connected_components(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict select_loop() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            select_component_loop(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict select_ring() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            if (tool_pipe_.selection_mode != SelectionMode::Edge && !mesh_selection_.faces.empty()) {
+                convert_component_selection(*m, tool_pipe_.selection_mode, SelectionMode::Edge, mesh_selection_);
+                tool_pipe_.selection_mode = SelectionMode::Edge;
+            }
+            select_edge_ring(*m, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict select_between() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            select_shortest_path(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict select_boundary() {
+        if (const HalfEdgeMesh* m = active_mesh()) {
+            select_boundary_components(*m, tool_pipe_.selection_mode, mesh_selection_);
+            overlay_dirty_ = true;
+        }
+        return selection_counts();
+    }
+
+    py::dict convert_selection(const std::string& target_mode) {
+        SelectionMode dst = parse_sel_mode(target_mode);
+        if (dst != SelectionMode::Item) {
+            if (const HalfEdgeMesh* m = active_mesh()) {
+                convert_component_selection(*m, tool_pipe_.selection_mode, dst, mesh_selection_);
+            }
+        }
+        tool_pipe_.selection_mode = dst;
+        overlay_dirty_ = true;
+        return selection_counts();
+    }
+
+    void save_selection_set(const std::string& name) {
+        if (name.empty()) return;
+        selection_sets_[name] = {tool_pipe_.selection_mode, mesh_selection_};
+    }
+
+    bool restore_selection_set(const std::string& name) {
+        auto it = selection_sets_.find(name);
+        if (it == selection_sets_.end()) return false;
+        tool_pipe_.selection_mode = it->second.first;
+        mesh_selection_ = it->second.second;
+        overlay_dirty_ = true;
+        return true;
+    }
+
+    bool delete_selection_set(const std::string& name) {
+        return selection_sets_.erase(name) > 0;
+    }
+
+    py::list list_selection_sets() const {
+        py::list out;
+        for (const auto& [name, pair] : selection_sets_) {
+            py::dict d;
+            d["name"] = name;
+            d["mode"] = sel_mode_to_str(pair.first);
+            d["count"] = pair.second.vertices.size() + pair.second.edges.size() + pair.second.faces.size();
+            out.append(std::move(d));
+        }
+        return out;
+    }
+
+    py::dict box_select(int pane_id, float ndc_x0, float ndc_y0, float ndc_x1, float ndc_y1,
+                        float aspect, const std::string& op_str = "replace") {
+        Vec2 mn{std::min(ndc_x0, ndc_x1), std::min(ndc_y0, ndc_y1)};
+        Vec2 mx{std::max(ndc_x0, ndc_x1), std::max(ndc_y0, ndc_y1)};
+        SelectionOp op = parse_sel_op(op_str);
+        Mat4 vp = pane_ref(pane_id).camera.view_proj(std::max(aspect, 0.05f));
+
+        size_t touched = 0;
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            if (op == SelectionOp::Replace) selected_instances_.clear();
+            scene_.instances.for_each([&](InstanceId id, const SceneInstance& inst) {
+                if (!inst.visible) return;
+                Vec3 center = inst.transform.translation;
+                if (const HalfEdgeMesh* m = scene_.meshes.get(inst.mesh)) {
+                    center = m->bounds().transform(inst.transform.to_matrix()).center();
+                }
+                Vec4 clip = vp * Vec4{center.x, center.y, center.z, 1.0f};
+                if (clip.w <= 1.0e-5f) return;
+                float nx = clip.x / clip.w, ny = clip.y / clip.w, nz = clip.z / clip.w;
+                if (nz >= -0.001f && nz <= 1.001f && nx >= mn.x && nx <= mx.x && ny >= mn.y && ny <= mx.y) {
+                    if (op == SelectionOp::Subtract) selected_instances_.erase(id);
+                    else selected_instances_.insert(id);
+                    ++touched;
+                }
+            });
+            selected_instance_ = selected_instances_.empty() ? std::nullopt : std::optional<InstanceId>(*selected_instances_.begin());
+        } else if (selected_instance_) {
+            if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
+                if (const HalfEdgeMesh* mesh = scene_.meshes.get(inst->mesh)) {
+                    touched = box_select_components(
+                        *mesh, inst->transform.to_matrix(), vp, mn, mx,
+                        tool_pipe_.selection_mode, op, mesh_selection_);
+                }
+            }
+        }
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+        py::dict out = selection_counts();
+        out["touched"] = touched;
+        return out;
     }
 
     py::dict pick_at(float ndc_x, float ndc_y, bool additive) {
@@ -564,18 +1006,27 @@ public:
         if (!best) {
             if (!additive) {
                 mesh_selection_.clear();
+                if (tool_pipe_.selection_mode == SelectionMode::Item) selected_instances_.clear();
                 overlay_dirty_ = true;
             }
             out["vertices"] = mesh_selection_.vertices.size();
             out["edges"] = mesh_selection_.edges.size();
             out["faces"] = mesh_selection_.faces.size();
+            out["items"] = selected_instances_.size();
             return out;
         }
 
         bool switched_item = !selected_instance_ || (*selected_instance_ != best->instance_id);
         selected_instance_ = best->instance_id;
-        if (switched_item || !additive) {
-            mesh_selection_.clear();
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            if (!additive) selected_instances_.clear();
+            selected_instances_.insert(best->instance_id);
+        } else {
+            selected_instances_.clear();
+            selected_instances_.insert(best->instance_id);
+            if (switched_item || !additive) {
+                mesh_selection_.clear();
+            }
         }
 
         switch (tool_pipe_.selection_mode) {
@@ -603,10 +1054,423 @@ public:
         out["vertices"] = mesh_selection_.vertices.size();
         out["edges"] = mesh_selection_.edges.size();
         out["faces"] = mesh_selection_.faces.size();
+        out["items"] = selected_instances_.size();
         return out;
     }
 
-    bool nudge_selection(float dx, float dy, float dz) {
+    // ------------------------------------------------------------------
+    // Phase 2 Interactive 3D Transform Gizmos (Move / Rotate / Scale / Combined)
+    // ------------------------------------------------------------------
+    py::dict get_gizmo_screen_data(int pane_id, float width, float height) const {
+        py::dict out;
+        out["visible"] = false;
+        out["tool"] = transform_tool_to_str(transform_tool_);
+        out["mode"] = sel_mode_to_str(tool_pipe_.selection_mode);
+        out["dragging"] = drag_.active;
+        out["drag_axis"] = drag_.axis_name;
+        out["drag_readout"] = drag_.last_readout;
+
+        if (transform_tool_ == TransformToolMode::None ||
+            transform_tool_ == TransformToolMode::ElementMove) {
+            return out;
+        }
+
+        GizmoFrame gf = compute_gizmo_frame(
+            scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+        if (!gf.visible) return out;
+
+        float safe_w = std::max(width, 1.0f);
+        float safe_h = std::max(height, 1.0f);
+        float aspect = safe_w / safe_h;
+        const OrbitCamera& cam = pane_ref(pane_id).camera;
+        Mat4 vp = cam.view_proj(aspect);
+
+        auto orig_px = project_to_screen(gf.origin, vp, safe_w, safe_h);
+        if (!orig_px) return out;
+
+        // Compute constant screen-size world scale (~92 px on standard viewports, ~68 px on small quad panes)
+        float world_scale = 1.0f;
+        if (cam.orthographic) {
+            float half_h = std::max(cam.distance * std::tan(cam.fov_y * 0.5f), 0.1f);
+            float target_px = std::clamp(std::min(safe_w, safe_h) * 0.16f, 52.0f, 92.0f);
+            world_scale = (target_px / safe_h) * (2.0f * half_h);
+        } else {
+            float dist = std::max(cam.eye().distance(gf.origin), 0.15f);
+            float target_px = std::clamp(std::min(safe_w, safe_h) * 0.16f, 52.0f, 92.0f);
+            world_scale = dist * std::tan(cam.fov_y * 0.5f) * 2.0f * (target_px / safe_h);
+        }
+
+        auto proj_or = [&](const Vec3& p) -> std::array<float, 2> {
+            if (auto pr = project_to_screen(p, vp, safe_w, safe_h)) return *pr;
+            return *orig_px;
+        };
+
+        out["visible"] = true;
+        out["origin_3d"] = gf.origin.to_array();
+        out["origin_px"] = *orig_px;
+        out["x_px"] = proj_or(gf.origin + gf.axis_x * world_scale);
+        out["y_px"] = proj_or(gf.origin + gf.axis_y * world_scale);
+        out["z_px"] = proj_or(gf.origin + gf.axis_z * world_scale);
+        out["axis_x"] = gf.axis_x.to_array();
+        out["axis_y"] = gf.axis_y.to_array();
+        out["axis_z"] = gf.axis_z.to_array();
+        out["world_scale"] = world_scale;
+
+        // Planar handle quads (XY, YZ, XZ)
+        float p0 = 0.24f * world_scale;
+        float p1 = 0.50f * world_scale;
+        auto make_quad = [&](const Vec3& a, const Vec3& b) {
+            py::list q;
+            q.append(proj_or(gf.origin + a * p0 + b * p0));
+            q.append(proj_or(gf.origin + a * p1 + b * p0));
+            q.append(proj_or(gf.origin + a * p1 + b * p1));
+            q.append(proj_or(gf.origin + a * p0 + b * p1));
+            return q;
+        };
+        out["xy_quad"] = make_quad(gf.axis_x, gf.axis_y);
+        out["yz_quad"] = make_quad(gf.axis_y, gf.axis_z);
+        out["xz_quad"] = make_quad(gf.axis_x, gf.axis_z);
+
+        // 3D Rotation Rings (36 segments each, slightly smaller radius in Combined mode for clean separation)
+        float ring_r = (transform_tool_ == TransformToolMode::Combined)
+                           ? (world_scale * 0.72f)
+                           : (world_scale * 0.96f);
+        auto make_ring = [&](const Vec3& u, const Vec3& v) {
+            py::list pts;
+            constexpr int kSegs = 36;
+            for (int i = 0; i <= kSegs; ++i) {
+                float a = kTau * static_cast<float>(i) / static_cast<float>(kSegs);
+                Vec3 wp = gf.origin + (u * std::cos(a) + v * std::sin(a)) * ring_r;
+                pts.append(proj_or(wp));
+            }
+            return pts;
+        };
+        out["rot_x_pts"] = make_ring(gf.axis_y, gf.axis_z);
+        out["rot_y_pts"] = make_ring(gf.axis_z, gf.axis_x);
+        out["rot_z_pts"] = make_ring(gf.axis_x, gf.axis_y);
+
+        // Scale tips in Combined mode sit slightly past Move arrowheads
+        float sc_len = (transform_tool_ == TransformToolMode::Combined)
+                           ? (world_scale * 1.18f)
+                           : world_scale;
+        out["sx_px"] = proj_or(gf.origin + gf.axis_x * sc_len);
+        out["sy_px"] = proj_or(gf.origin + gf.axis_y * sc_len);
+        out["sz_px"] = proj_or(gf.origin + gf.axis_z * sc_len);
+        return out;
+    }
+
+    bool begin_gizmo_drag(int pane_id, const std::string& axis_name,
+                          float ndc_x, float ndc_y, float aspect) {
+        GizmoFrame gf = compute_gizmo_frame(
+            scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+        if (!gf.visible) return false;
+
+        const OrbitCamera& cam = pane_ref(pane_id).camera;
+        auto ray = cam.screen_ray(ndc_x, ndc_y, std::max(aspect, 0.05f));
+        if (!ray) return false;
+
+        drag_ = ActiveGizmoDrag{};
+        drag_.active = true;
+        drag_.axis_name = axis_name;
+        drag_.start_frame = gf;
+        drag_.start_ndc_x = ndc_x;
+        drag_.start_ndc_y = ndc_y;
+        drag_.is_item_mode = (tool_pipe_.selection_mode == SelectionMode::Item);
+
+        Vec3 cam_fwd = (cam.target - cam.eye()).normalized();
+
+        // Snapshot target items OR target mesh vertices
+        if (drag_.is_item_mode) {
+            for (InstanceId id : selected_instances_) {
+                if (const SceneInstance* inst = scene_.instances.get(id)) {
+                    drag_.base_instances.emplace_back(id, inst->transform);
+                }
+            }
+            if (drag_.base_instances.empty() && selected_instance_) {
+                if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
+                    drag_.base_instances.emplace_back(*selected_instance_, inst->transform);
+                }
+            }
+            if (drag_.base_instances.empty()) { drag_.active = false; return false; }
+        } else {
+            if (!selected_instance_) { drag_.active = false; return false; }
+            const SceneInstance* inst = scene_.instances.get(*selected_instance_);
+            if (!inst) { drag_.active = false; return false; }
+            const HalfEdgeMesh* mesh = scene_.meshes.get(inst->mesh);
+            if (!mesh) { drag_.active = false; return false; }
+            auto verts = mesh_selection_.affected_vertices(*mesh);
+            if (verts.empty()) { drag_.active = false; return false; }
+
+            drag_.mesh_id = inst->mesh;
+            drag_.mesh_world = inst->transform.to_matrix();
+            drag_.mesh_inv_world = drag_.mesh_world.inverse();
+            // If Falloff is SoftSelect/Radial/Linear, include all vertices within falloff radius!
+            if (falloff_kind_ == FalloffKind::SoftSelect) {
+                mesh->vertices.for_each([&](VertexId vid, const Vertex& v) {
+                    drag_.base_vertices.emplace_back(vid, v.position);
+                });
+            } else {
+                drag_.base_vertices.reserve(verts.size());
+                for (VertexId vid : verts) {
+                    if (const Vertex* v = mesh->vertices.get(vid)) {
+                        drag_.base_vertices.emplace_back(vid, v->position);
+                    }
+                }
+            }
+        }
+
+        // Configure drag constraint axis / plane
+        auto set_plane = [&](const Vec3& normal) {
+            Vec3 n = normal.normalized();
+            if (std::abs(ray->direction.dot(n)) < 0.08f) n = -cam_fwd;
+            if (auto pl = Plane::from_origin_normal(gf.origin, n)) {
+                drag_.drag_plane = *pl;
+                if (auto hit = pl->intersect_ray(*ray)) drag_.start_plane_hit = *hit;
+                else drag_.start_plane_hit = gf.origin;
+            }
+        };
+
+        if (axis_name == "move_x" || axis_name == "scale_x") {
+            drag_.drag_axis_vec = gf.axis_x;
+            drag_.start_axis_t = ray_closest_param_on_axis(*ray, gf.origin, drag_.drag_axis_vec);
+        } else if (axis_name == "move_y" || axis_name == "scale_y") {
+            drag_.drag_axis_vec = gf.axis_y;
+            drag_.start_axis_t = ray_closest_param_on_axis(*ray, gf.origin, drag_.drag_axis_vec);
+        } else if (axis_name == "move_z" || axis_name == "scale_z") {
+            drag_.drag_axis_vec = gf.axis_z;
+            drag_.start_axis_t = ray_closest_param_on_axis(*ray, gf.origin, drag_.drag_axis_vec);
+        } else if (axis_name == "move_xy") {
+            set_plane(gf.axis_z);
+        } else if (axis_name == "move_yz") {
+            set_plane(gf.axis_x);
+        } else if (axis_name == "move_xz") {
+            set_plane(gf.axis_y);
+        } else if (axis_name == "move_free") {
+            set_plane(-cam_fwd);
+        } else if (axis_name == "rotate_x" || axis_name == "rotate_y" ||
+                   axis_name == "rotate_z" || axis_name == "rotate_screen") {
+            Vec3 rot_ax = gf.axis_y;
+            if (axis_name == "rotate_x") rot_ax = gf.axis_x;
+            else if (axis_name == "rotate_z") rot_ax = gf.axis_z;
+            else if (axis_name == "rotate_screen") rot_ax = -cam_fwd;
+            drag_.drag_axis_vec = rot_ax.normalized();
+            set_plane(drag_.drag_axis_vec);
+            Vec3 v0 = (drag_.start_plane_hit - gf.origin);
+            v0 = v0 - drag_.drag_axis_vec * v0.dot(drag_.drag_axis_vec);
+            drag_.start_vec = (v0.length_squared() > 1.0e-6f) ? v0.normalized() : Vec3::unit_x();
+        }
+        return true;
+    }
+
+    py::dict update_gizmo_drag(int pane_id, float ndc_x, float ndc_y, float aspect,
+                               bool snap_override = false) {
+        py::dict out;
+        out["ok"] = false;
+        if (!drag_.active) return out;
+
+        const OrbitCamera& cam = pane_ref(pane_id).camera;
+        auto ray = cam.screen_ray(ndc_x, ndc_y, std::max(aspect, 0.05f));
+        if (!ray) return out;
+
+        Vec3 wt = Vec3::zero();
+        Quat wr = Quat::identity();
+        Vec3 ls = Vec3::one();
+        char buf[96]{};
+
+        ToolPipe pipe_snap = tool_pipe_;
+        if (snap_override && pipe_snap.snap_mode == SnapMode::None) {
+            pipe_snap.snap_mode = SnapMode::Grid;
+        }
+        pipe_snap.falloff = current_falloff_for_active();
+
+        const std::string& ax = drag_.axis_name;
+        if (ax == "move_x" || ax == "move_y" || ax == "move_z") {
+            float t = ray_closest_param_on_axis(*ray, drag_.start_frame.origin, drag_.drag_axis_vec);
+            float dt = t - drag_.start_axis_t;
+            if (pipe_snap.snap_mode == SnapMode::Grid && pipe_snap.snap_step > 1.0e-5f) {
+                dt = std::round(dt / pipe_snap.snap_step) * pipe_snap.snap_step;
+            }
+            wt = drag_.drag_axis_vec * dt;
+            std::snprintf(buf, sizeof(buf), "Move %c: %+.3f m",
+                          ax == "move_x" ? 'X' : (ax == "move_y" ? 'Y' : 'Z'), dt);
+        } else if (ax == "move_xy" || ax == "move_yz" || ax == "move_xz" || ax == "move_free") {
+            if (auto hit = drag_.drag_plane.intersect_ray(*ray)) {
+                wt = *hit - drag_.start_plane_hit;
+                if (pipe_snap.snap_mode == SnapMode::Grid && pipe_snap.snap_step > 1.0e-5f) {
+                    wt.x = std::round(wt.x / pipe_snap.snap_step) * pipe_snap.snap_step;
+                    wt.y = std::round(wt.y / pipe_snap.snap_step) * pipe_snap.snap_step;
+                    wt.z = std::round(wt.z / pipe_snap.snap_step) * pipe_snap.snap_step;
+                }
+            }
+            std::snprintf(buf, sizeof(buf), "Move: (%+.2f, %+.2f, %+.2f) m", wt.x, wt.y, wt.z);
+        } else if (ax == "rotate_x" || ax == "rotate_y" || ax == "rotate_z" || ax == "rotate_screen") {
+            float angle = 0.0f;
+            if (auto hit = drag_.drag_plane.intersect_ray(*ray)) {
+                Vec3 v1 = *hit - drag_.start_frame.origin;
+                v1 = v1 - drag_.drag_axis_vec * v1.dot(drag_.drag_axis_vec);
+                if (v1.length_squared() > 1.0e-6f) {
+                    v1 = v1.normalized();
+                    float sin_a = drag_.drag_axis_vec.dot(drag_.start_vec.cross(v1));
+                    float cos_a = std::clamp(drag_.start_vec.dot(v1), -1.0f, 1.0f);
+                    angle = std::atan2(sin_a, cos_a);
+                }
+            } else {
+                angle = (ndc_x - drag_.start_ndc_x) * kPi;
+            }
+            if (snap_override || pipe_snap.snap_mode == SnapMode::Grid) {
+                float step = to_radians(15.0f);
+                angle = std::round(angle / step) * step;
+            }
+            wr = Quat::from_axis_angle(drag_.drag_axis_vec, angle);
+            std::snprintf(buf, sizeof(buf), "Rotate %c: %+.1f°",
+                          ax == "rotate_x" ? 'X' : (ax == "rotate_y" ? 'Y' : (ax == "rotate_z" ? 'Z' : 'S')),
+                          to_degrees(angle));
+        } else if (ax == "scale_x" || ax == "scale_y" || ax == "scale_z") {
+            float t = ray_closest_param_on_axis(*ray, drag_.start_frame.origin, drag_.drag_axis_vec);
+            float dt = t - drag_.start_axis_t;
+            float factor = std::clamp(1.0f + dt, 0.05f, 20.0f);
+            if (snap_override || pipe_snap.snap_mode == SnapMode::Grid) {
+                factor = std::max(0.05f, std::round(factor * 10.0f) / 10.0f);
+            }
+            if (ax == "scale_x") ls.x = factor;
+            else if (ax == "scale_y") ls.y = factor;
+            else ls.z = factor;
+            std::snprintf(buf, sizeof(buf), "Scale %c: %.1f%%",
+                          ax == "scale_x" ? 'X' : (ax == "scale_y" ? 'Y' : 'Z'), factor * 100.0f);
+        } else if (ax == "scale_uniform") {
+            float d = (ndc_x - drag_.start_ndc_x) + (ndc_y - drag_.start_ndc_y);
+            float factor = std::clamp(std::exp(d * 1.8f), 0.05f, 20.0f);
+            if (snap_override || pipe_snap.snap_mode == SnapMode::Grid) {
+                factor = std::max(0.05f, std::round(factor * 10.0f) / 10.0f);
+            }
+            ls = {factor, factor, factor};
+            std::snprintf(buf, sizeof(buf), "Scale Uniform: %.1f%%", factor * 100.0f);
+        }
+
+        drag_.last_readout = buf;
+
+        if (drag_.is_item_mode) {
+            for (const auto& [iid, base_t] : drag_.base_instances) {
+                SceneInstance* inst = scene_.instances.get(iid);
+                if (!inst) continue;
+                Transform nt = base_t;
+                // Rotate & scale around Action Center pivot
+                Vec3 rel = base_t.translation - drag_.start_frame.origin;
+                Vec3 scaled_rel = drag_.start_frame.axis_x * (rel.dot(drag_.start_frame.axis_x) * ls.x) +
+                                  drag_.start_frame.axis_y * (rel.dot(drag_.start_frame.axis_y) * ls.y) +
+                                  drag_.start_frame.axis_z * (rel.dot(drag_.start_frame.axis_z) * ls.z);
+                nt.translation = drag_.start_frame.origin + wr.rotate_vec3(scaled_rel) + wt;
+                nt.rotation = (wr * base_t.rotation).normalized();
+                nt.scale = {
+                    std::max(base_t.scale.x * ls.x, 0.02f),
+                    std::max(base_t.scale.y * ls.y, 0.02f),
+                    std::max(base_t.scale.z * ls.z, 0.02f),
+                };
+                inst->transform = nt;
+            }
+        } else if (HalfEdgeMesh* mesh = scene_.meshes.get(drag_.mesh_id)) {
+            apply_vertex_transform_from_snapshot(
+                *mesh, drag_.mesh_world, drag_.mesh_inv_world,
+                drag_.base_vertices, drag_.start_frame, pipe_snap, wt, wr, ls);
+        }
+
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+
+        out["ok"] = true;
+        out["readout"] = drag_.last_readout;
+        out["tx"] = wt.x; out["ty"] = wt.y; out["tz"] = wt.z;
+        Vec3 er = wr.to_euler_xyz();
+        out["rx_deg"] = to_degrees(er.x);
+        out["ry_deg"] = to_degrees(er.y);
+        out["rz_deg"] = to_degrees(er.z);
+        out["sx"] = ls.x; out["sy"] = ls.y; out["sz"] = ls.z;
+        return out;
+    }
+
+    bool end_gizmo_drag(bool commit = true) {
+        if (!drag_.active) return false;
+        drag_.active = false;
+        drag_.last_readout.clear();
+
+        if (drag_.is_item_mode) {
+            if (!commit) {
+                for (const auto& [iid, base_t] : drag_.base_instances) {
+                    if (SceneInstance* inst = scene_.instances.get(iid)) inst->transform = base_t;
+                }
+            } else {
+                InstanceTransformDelta delta;
+                for (const auto& [iid, base_t] : drag_.base_instances) {
+                    if (const SceneInstance* inst = scene_.instances.get(iid)) {
+                        if (inst->transform.translation != base_t.translation ||
+                            inst->transform.rotation != base_t.rotation ||
+                            inst->transform.scale != base_t.scale) {
+                            delta.entries.emplace_back(iid, base_t, inst->transform);
+                        }
+                    }
+                }
+                if (!delta.entries.empty()) undo_stack_.push_instance_transform(std::move(delta));
+            }
+        } else if (HalfEdgeMesh* mesh = scene_.meshes.get(drag_.mesh_id)) {
+            if (!commit) {
+                for (const auto& [vid, base_p] : drag_.base_vertices) {
+                    mesh->set_vertex_position(vid, base_p);
+                }
+            } else {
+                VertexMoveDelta delta;
+                delta.entries.reserve(drag_.base_vertices.size());
+                for (const auto& [vid, base_p] : drag_.base_vertices) {
+                    if (const Vertex* v = mesh->vertices.get(vid)) {
+                        if (v->position.distance_squared(base_p) > 1.0e-10f) {
+                            delta.entries.emplace_back(vid, base_p, v->position);
+                        }
+                    }
+                }
+                if (!delta.entries.empty()) undo_stack_.push_applied(std::move(delta));
+            }
+        }
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+        return true;
+    }
+
+    bool begin_element_move(int pane_id, float ndc_x, float ndc_y, float aspect) {
+        auto pick = pane_pick_at(pane_id, ndc_x, ndc_y, aspect, false);
+        if (!py::cast<bool>(pick["hit"])) return false;
+        return begin_gizmo_drag(pane_id, "move_free", ndc_x, ndc_y, aspect);
+    }
+
+    bool apply_numeric_transform(float tx, float ty, float tz,
+                                 float rx_deg, float ry_deg, float rz_deg,
+                                 float sx, float sy, float sz) {
+        GizmoFrame gf = compute_gizmo_frame(
+            scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+        Vec3 wt{tx, ty, tz};
+        Quat wr = Quat::from_euler_xyz(to_radians(rx_deg), to_radians(ry_deg), to_radians(rz_deg));
+        Vec3 ls{std::max(sx, 0.01f), std::max(sy, 0.01f), std::max(sz, 0.01f)};
+
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            InstanceTransformDelta delta;
+            for (InstanceId id : selected_instances_) {
+                SceneInstance* inst = scene_.instances.get(id);
+                if (!inst) continue;
+                Transform old_t = inst->transform;
+                Transform nt = old_t;
+                nt.translation += wt;
+                nt.rotation = (wr * old_t.rotation).normalized();
+                nt.scale = {old_t.scale.x * ls.x, old_t.scale.y * ls.y, old_t.scale.z * ls.z};
+                inst->transform = nt;
+                delta.entries.emplace_back(id, old_t, nt);
+            }
+            if (delta.entries.empty()) return false;
+            undo_stack_.push_instance_transform(std::move(delta));
+            tlas_dirty_ = true;
+            overlay_dirty_ = true;
+            return true;
+        }
+
         if (!selected_instance_) return false;
         const SceneInstance* inst = scene_.instances.get(*selected_instance_);
         if (!inst) return false;
@@ -614,7 +1478,392 @@ public:
         if (!mesh) return false;
 
         MeshSelection active_sel = mesh_selection_;
-        if (active_sel.vertices.empty() && active_sel.edges.empty() && active_sel.faces.empty()) {
+        if (active_sel.empty()) {
+            for (VertexId v : mesh->vertices.keys()) active_sel.vertices.insert(v);
+        }
+        if (!gf.visible) {
+            gf.visible = true;
+            gf.origin = mesh->bounds().transform(inst->transform.to_matrix()).center();
+        }
+
+        auto verts = active_sel.affected_vertices(*mesh);
+        std::vector<std::pair<VertexId, Vec3>> base;
+        base.reserve(verts.size());
+        for (VertexId vid : verts) {
+            if (const Vertex* v = mesh->vertices.get(vid)) base.emplace_back(vid, v->position);
+        }
+        Mat4 world = inst->transform.to_matrix();
+        Mat4 inv_w = world.inverse();
+        ToolPipe pipe = tool_pipe_;
+        pipe.falloff = current_falloff_for_active();
+
+        apply_vertex_transform_from_snapshot(*mesh, world, inv_w, base, gf, pipe, wt, wr, ls);
+        VertexMoveDelta delta;
+        for (const auto& [vid, old_p] : base) {
+            if (const Vertex* v = mesh->vertices.get(vid)) {
+                delta.entries.emplace_back(vid, old_p, v->position);
+            }
+        }
+        undo_stack_.push_applied(std::move(delta));
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2 Complete Modeling, Duplicate, Deform & Catmull-Clark Sub-D Dispatcher
+    // ------------------------------------------------------------------
+    py::dict run_modeling_op(const std::string& op_name, const py::dict& params = py::dict()) {
+        py::dict out;
+        out["ok"] = false;
+        out["message"] = "No selected item";
+
+        if (!selected_instance_) return out;
+        SceneInstance* inst = scene_.instances.get(*selected_instance_);
+        if (!inst) return out;
+        MeshId mesh_id = inst->mesh;
+        HalfEdgeMesh* mesh = scene_.meshes.get(mesh_id);
+        if (!mesh) return out;
+
+        // --- Duplicate & GPU Instancing Suite (Iter 18) ---
+        if (op_name == "dup.clone" || op_name == "dup.instance" ||
+            op_name == "dup.array" || op_name == "dup.radial") {
+            bool instanced = (op_name == "dup.instance") || param_bool(params, "instanced", true);
+            size_t created = 0;
+            Mat4 base_mat_copy = inst->transform.to_matrix();
+            (void)base_mat_copy;
+            Transform base_xf = inst->transform;
+            MaterialId base_mat = inst->material;
+            std::string base_name = inst->name;
+            HalfEdgeMesh mesh_copy = *mesh;
+
+            auto spawn_copy = [&](const Transform& xf, const std::string& suffix) {
+                MeshId target_mid = mesh_id;
+                if (!instanced) {
+                    target_mid = scene_.meshes.insert(mesh_copy);
+                }
+                SceneInstance ni;
+                ni.name = base_name + suffix;
+                ni.mesh = target_mid;
+                ni.material = base_mat;
+                ni.transform = xf;
+                scene_.instances.insert(std::move(ni));
+                ++created;
+            };
+
+            if (op_name == "dup.clone" || op_name == "dup.instance") {
+                int count = std::clamp(param_int(params, "count", 3), 1, 64);
+                float dx = param_float(params, "offset_x", 1.5f);
+                float dy = param_float(params, "offset_y", 0.0f);
+                float dz = param_float(params, "offset_z", 0.0f);
+                for (int i = 1; i <= count; ++i) {
+                    Transform xf = base_xf;
+                    xf.translation += Vec3{dx * i, dy * i, dz * i};
+                    spawn_copy(xf, (instanced ? "_Inst" : "_Clone") + std::to_string(i));
+                }
+            } else if (op_name == "dup.array") {
+                int nx = std::clamp(param_int(params, "nx", 3), 1, 16);
+                int ny = std::clamp(param_int(params, "ny", 1), 1, 16);
+                int nz = std::clamp(param_int(params, "nz", 3), 1, 16);
+                float sp = param_float(params, "spacing", 1.6f);
+                for (int ix = 0; ix < nx; ++ix) {
+                    for (int iy = 0; iy < ny; ++iy) {
+                        for (int iz = 0; iz < nz; ++iz) {
+                            if (ix == 0 && iy == 0 && iz == 0) continue;
+                            Transform xf = base_xf;
+                            xf.translation += Vec3{ix * sp, iy * sp, iz * sp};
+                            spawn_copy(xf, "_Arr_" + std::to_string(ix) + "_" + std::to_string(iz));
+                        }
+                    }
+                }
+            } else if (op_name == "dup.radial") {
+                int count = std::clamp(param_int(params, "count", 6), 2, 64);
+                float radius = param_float(params, "radius", 2.0f);
+                Vec3 center = base_xf.translation;
+                for (int i = 1; i < count; ++i) {
+                    float ang = kTau * static_cast<float>(i) / static_cast<float>(count);
+                    Transform xf = base_xf;
+                    xf.translation = center + Vec3{std::cos(ang) * radius, 0.0f, std::sin(ang) * radius};
+                    xf.rotation = (Quat::from_rotation_y(-ang) * base_xf.rotation).normalized();
+                    spawn_copy(xf, "_Rad" + std::to_string(i));
+                }
+            }
+            tlas_dirty_ = true;
+            falloff_dirty_ = true;
+            overlay_dirty_ = true;
+            out["ok"] = created > 0;
+            out["message"] = "Created " + std::to_string(created) + (instanced ? " GPU instances" : " mesh clones");
+            return out;
+        }
+
+        // Freeze Item Transform into local mesh vertices (Iter 20 / Snaps tab)
+        if (op_name == "snap.freeze") {
+            Mat4 world = inst->transform.to_matrix();
+            HalfEdgeMesh before = *mesh;
+            for (VertexId vid : mesh->vertices.keys()) {
+                if (const Vertex* v = mesh->vertices.get(vid)) {
+                    mesh->set_vertex_position(vid, world.transform_point3(v->position));
+                }
+            }
+            Transform old_xf = inst->transform;
+            inst->transform = Transform::identity();
+            undo_stack_.push_mesh_snapshot(mesh_id, std::move(before), *mesh);
+            InstanceTransformDelta itd;
+            itd.entries.emplace_back(*selected_instance_, old_xf, Transform::identity());
+            undo_stack_.push_instance_transform(std::move(itd));
+            blas_cache_.erase(mesh_id);
+            tlas_dirty_ = true;
+            falloff_dirty_ = true;
+            overlay_dirty_ = true;
+            out["ok"] = true;
+            out["message"] = "Froze Item Transform into local mesh vertices";
+            return out;
+        }
+
+        // Edge Crease Weight (in-place)
+        if (op_name == "edge.crease") {
+            float weight = param_float(params, "weight", 0.5f);
+            if (weight > 1.0f) weight *= 0.01f;
+            HalfEdgeMesh before = *mesh;
+            op_set_edge_crease(*mesh, mesh_selection_, weight);
+            undo_stack_.push_mesh_snapshot(mesh_id, std::move(before), *mesh);
+            out["ok"] = true;
+            out["message"] = "Assigned Sub-D Edge Crease weight=" + std::to_string(weight);
+            return out;
+        }
+
+        // --- Topological & Deformer Modeling Operations ---
+        ToolPipe pipe = tool_pipe_;
+        pipe.falloff = current_falloff_for_active();
+        ModelingResult res{};
+
+        if (op_name == "edit.extrude" || op_name == "poly.extrude") {
+            res = op_extrude_polygons(*mesh, mesh_selection_,
+                                      param_float(params, "shift", 0.25f),
+                                      param_bool(params, "group", true));
+        } else if (op_name == "edit.extend") {
+            res = op_edge_extend(*mesh, mesh_selection_, param_float(params, "offset", 0.25f));
+        } else if (op_name == "edit.thicken") {
+            res = op_thicken(*mesh, param_float(params, "offset", 0.08f));
+        } else if (op_name == "poly.inset") {
+            res = op_inset_polygons(*mesh, mesh_selection_,
+                                    param_float(params, "inset", 0.08f),
+                                    param_bool(params, "group", true));
+        } else if (op_name == "edit.bevel") {
+            // Context-sensitive Modo Bevel (B)!
+            if (tool_pipe_.selection_mode == SelectionMode::Vertex) {
+                res = op_bevel_vertices(*mesh, mesh_selection_, param_float(params, "width", 0.08f));
+            } else if (tool_pipe_.selection_mode == SelectionMode::Edge) {
+                res = op_bevel_edges(*mesh, mesh_selection_,
+                                     param_float(params, "inset", 0.06f),
+                                     static_cast<uint32_t>(param_int(params, "segments", 2)));
+            } else {
+                res = op_bevel_polygons(*mesh, mesh_selection_,
+                                        param_float(params, "shift", 0.12f),
+                                        param_float(params, "inset", 0.06f),
+                                        param_bool(params, "group", true));
+            }
+        } else if (op_name == "poly.bevel") {
+            res = op_bevel_polygons(*mesh, mesh_selection_,
+                                    param_float(params, "shift", 0.12f),
+                                    param_float(params, "inset", 0.06f),
+                                    param_bool(params, "group", true));
+        } else if (op_name == "edge.bevel") {
+            res = op_bevel_edges(*mesh, mesh_selection_,
+                                 param_float(params, "inset", 0.06f),
+                                 static_cast<uint32_t>(param_int(params, "segments", 2)));
+        } else if (op_name == "vert.bevel") {
+            res = op_bevel_vertices(*mesh, mesh_selection_, param_float(params, "width", 0.08f));
+        } else if (op_name == "edit.loop_slice" || op_name == "edge.add_loop") {
+            res = op_loop_slice(*mesh, mesh_selection_,
+                                static_cast<uint32_t>(param_int(params, "count", op_name == "edge.add_loop" ? 1 : 2)),
+                                param_float(params, "pinch", 0.0f));
+        } else if (op_name == "edit.slice") {
+            Vec3 c = mesh->bounds().center();
+            auto pl = Plane::from_origin_normal(c, Vec3::unit_y());
+            res = op_planar_slice(*mesh, pl.value_or(Plane::world_xz()));
+        } else if (op_name == "edit.axis_slice") {
+            res = op_axis_slice(*mesh,
+                                static_cast<uint32_t>(param_int(params, "nx", 2)),
+                                static_cast<uint32_t>(param_int(params, "ny", 2)),
+                                static_cast<uint32_t>(param_int(params, "nz", 2)));
+        } else if (op_name == "edit.edge_slice") {
+            res = op_edge_slice(*mesh, mesh_selection_);
+        } else if (op_name == "edge.slide") {
+            res = op_edge_slide(*mesh, mesh_selection_, param_float(params, "factor", 0.25f));
+        } else if (op_name == "edge.spin") {
+            res = op_spin_quads(*mesh, mesh_selection_);
+        } else if (op_name == "poly.bridge") {
+            res = op_bridge_polygons(*mesh, mesh_selection_,
+                                     static_cast<uint32_t>(param_int(params, "segments", 2)),
+                                     param_float(params, "twist", 0.0f));
+        } else if (op_name == "edge.bridge") {
+            res = op_bridge_edges(*mesh, mesh_selection_,
+                                  static_cast<uint32_t>(param_int(params, "segments", 2)));
+        } else if (op_name == "edge.collapse") {
+            res = op_collapse(*mesh, mesh_selection_);
+        } else if (op_name == "edge.remove") {
+            res = op_remove_dissolve(*mesh, mesh_selection_, tool_pipe_.selection_mode);
+        } else if (op_name == "vert.split" || op_name == "edge.split") {
+            res = op_split_disconnect(*mesh, mesh_selection_, tool_pipe_.selection_mode);
+        } else if (op_name == "poly.flip") {
+            res = op_flip_normals(*mesh, mesh_selection_);
+        } else if (op_name == "poly.align") {
+            res = op_align_normals(*mesh);
+        } else if (op_name == "poly.triple") {
+            res = op_triple(*mesh, mesh_selection_);
+        } else if (op_name == "poly.spikey") {
+            res = op_spikey(*mesh, mesh_selection_, param_float(params, "strength", 0.18f));
+        } else if (op_name == "poly.make") {
+            res = op_make_poly(*mesh, mesh_selection_);
+        } else if (op_name == "vert.merge") {
+            res = op_merge_vertices(*mesh, param_float(params, "distance", 0.02f));
+        } else if (op_name == "vert.join" || op_name == "vert.drag_weld") {
+            res = op_join_vertices(*mesh, mesh_selection_, false);
+        } else if (op_name == "vert.join_avg") {
+            res = op_join_vertices(*mesh, mesh_selection_, true);
+        } else if (op_name == "vert.set_pos") {
+            res = op_set_vertex_position(*mesh, mesh_selection_,
+                                         param_int(params, "axis", 1),
+                                         param_float(params, "value", 0.0f));
+        } else if (op_name == "vert.extrude") {
+            res = op_vertex_extrude(*mesh, mesh_selection_,
+                                    param_float(params, "shift", 0.20f),
+                                    param_float(params, "width", 0.10f));
+        } else if (op_name == "edit.center_sel") {
+            res = op_center_selection(*mesh, mesh_selection_);
+        } else if (op_name == "edit.cleanup") {
+            res = op_mesh_cleanup(*mesh, param_float(params, "distance", 0.001f));
+        } else if (op_name == "dup.mirror") {
+            res = op_mirror_mesh(*mesh, param_int(params, "axis", 0),
+                                 param_bool(params, "merge", true),
+                                 param_float(params, "offset", 0.0f));
+        } else if (op_name == "dup.radial_sweep") {
+            res = op_radial_sweep(*mesh,
+                                  static_cast<uint32_t>(param_int(params, "steps", 8)),
+                                  param_float(params, "angle", 360.0f),
+                                  param_int(params, "axis", 1));
+        } else if (op_name == "def.push") {
+            res = op_deform_push(*mesh, mesh_selection_, pipe, param_float(params, "distance", 0.08f));
+        } else if (op_name == "def.smooth") {
+            res = op_deform_smooth(*mesh, mesh_selection_, pipe,
+                                   static_cast<uint32_t>(param_int(params, "iterations", 4)),
+                                   param_float(params, "strength", 0.45f));
+        } else if (op_name == "def.bend") {
+            res = op_deform_bend(*mesh, mesh_selection_, pipe,
+                                 param_float(params, "angle", 45.0f),
+                                 param_int(params, "axis", 1));
+        } else if (op_name == "def.twist") {
+            res = op_deform_twist(*mesh, mesh_selection_, pipe,
+                                  param_float(params, "angle", 60.0f),
+                                  param_int(params, "axis", 1));
+        } else if (op_name == "def.taper" || op_name == "xform.taper") {
+            res = op_deform_taper(*mesh, mesh_selection_, pipe,
+                                  param_float(params, "factor", -0.35f),
+                                  param_int(params, "axis", 1));
+        } else if (op_name == "def.vortex") {
+            res = op_deform_vortex(*mesh, mesh_selection_, pipe,
+                                   param_float(params, "angle", 90.0f),
+                                   param_float(params, "radius", 2.0f));
+        } else if (op_name == "def.magnet") {
+            res = op_deform_magnet(*mesh, mesh_selection_, pipe,
+                                   Vec3{param_float(params, "dx", 0.0f),
+                                        param_float(params, "dy", 0.25f),
+                                        param_float(params, "dz", 0.0f)});
+        } else if (op_name == "poly.subdivide") {
+            res = op_subdivide_catmull_clark(
+                *mesh,
+                static_cast<uint32_t>(param_int(params, "levels", 1)),
+                param_bool(params, "faceted", false));
+        } else {
+            out["message"] = "Unknown modeling op: " + op_name;
+            return out;
+        }
+
+        if (!res.modified) {
+            out["message"] = res.summary;
+            return out;
+        }
+
+        HalfEdgeMesh before = *mesh;
+        *mesh = std::move(res.mesh);
+        mesh->dirty = MeshDirtyFlags::all();
+        mesh->generation += 1;
+        undo_stack_.push_mesh_snapshot(mesh_id, std::move(before), *mesh);
+        subd_cages_.erase(mesh_id);
+        mesh_selection_.clear();
+        blas_cache_.erase(mesh_id);
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+
+        out["ok"] = true;
+        out["message"] = res.summary;
+        return out;
+    }
+
+    py::dict toggle_subd_preview(uint32_t level = 2) {
+        py::dict out;
+        out["ok"] = false;
+        out["subd_active"] = false;
+        if (!selected_instance_) { out["message"] = "No selected item"; return out; }
+        const SceneInstance* inst = scene_.instances.get(*selected_instance_);
+        if (!inst) return out;
+        MeshId mid = inst->mesh;
+        HalfEdgeMesh* mesh = scene_.meshes.get(mid);
+        if (!mesh) return out;
+
+        auto it = subd_cages_.find(mid);
+        if (it != subd_cages_.end()) {
+            *mesh = std::move(it->second);
+            subd_cages_.erase(it);
+            mesh->dirty = MeshDirtyFlags::all();
+            mesh->generation += 1;
+            mesh_selection_.clear();
+            blas_cache_.erase(mid);
+            tlas_dirty_ = true;
+            falloff_dirty_ = true;
+            overlay_dirty_ = true;
+            out["ok"] = true;
+            out["subd_active"] = false;
+            out["message"] = "Sub-D Preview OFF (restored base control cage)";
+            return out;
+        }
+
+        HalfEdgeMesh cage = *mesh;
+        auto res = op_subdivide_catmull_clark(cage, std::clamp(level, 1u, 3u), false);
+        if (!res.modified) { out["message"] = res.summary; return out; }
+        subd_cages_[mid] = std::move(cage);
+        *mesh = std::move(res.mesh);
+        mesh->dirty = MeshDirtyFlags::all();
+        mesh->generation += 1;
+        mesh_selection_.clear();
+        blas_cache_.erase(mid);
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+        out["ok"] = true;
+        out["subd_active"] = true;
+        out["message"] = "Sub-D Preview ON — " + res.summary;
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Legacy Quick Nudge + Unified Undo/Redo
+    // ------------------------------------------------------------------
+    bool nudge_selection(float dx, float dy, float dz) {
+        if (tool_pipe_.selection_mode == SelectionMode::Item) {
+            return apply_numeric_transform(dx, dy, dz, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+        }
+        if (!selected_instance_) return false;
+        const SceneInstance* inst = scene_.instances.get(*selected_instance_);
+        if (!inst) return false;
+        HalfEdgeMesh* mesh = scene_.meshes.get(inst->mesh);
+        if (!mesh) return false;
+
+        MeshSelection active_sel = mesh_selection_;
+        if (active_sel.empty()) {
             for (VertexId v : mesh->vertices.keys()) active_sel.vertices.insert(v);
         }
 
@@ -631,12 +1880,8 @@ public:
     }
 
     bool undo() {
-        if (!selected_instance_) return false;
-        const SceneInstance* inst = scene_.instances.get(*selected_instance_);
-        if (!inst) return false;
-        HalfEdgeMesh* mesh = scene_.meshes.get(inst->mesh);
-        if (!mesh) return false;
-        if (undo_stack_.undo(*mesh)) {
+        if (undo_stack_.undo_scene(scene_, selected_instance_)) {
+            blas_cache_.clear();
             tlas_dirty_ = true;
             falloff_dirty_ = true;
             overlay_dirty_ = true;
@@ -646,12 +1891,8 @@ public:
     }
 
     bool redo() {
-        if (!selected_instance_) return false;
-        const SceneInstance* inst = scene_.instances.get(*selected_instance_);
-        if (!inst) return false;
-        HalfEdgeMesh* mesh = scene_.meshes.get(inst->mesh);
-        if (!mesh) return false;
-        if (undo_stack_.redo(*mesh)) {
+        if (undo_stack_.redo_scene(scene_, selected_instance_)) {
+            blas_cache_.clear();
             tlas_dirty_ = true;
             falloff_dirty_ = true;
             overlay_dirty_ = true;
@@ -663,6 +1904,9 @@ public:
     size_t undo_depth() const { return undo_stack_.undo_depth(); }
     size_t redo_depth() const { return undo_stack_.redo_depth(); }
 
+    // ------------------------------------------------------------------
+    // Async I/O & Multi-Viewport Zero-Copy Render
+    // ------------------------------------------------------------------
     uint64_t enqueue_import(const std::string& path) {
         return io_loader_.enqueue_import(path);
     }
@@ -690,6 +1934,8 @@ public:
                 size_t faces = ev.mesh->faces.size();
                 InstanceId id = scene_.add_imported_mesh(name, std::move(*ev.mesh));
                 selected_instance_ = id;
+                selected_instances_.clear();
+                selected_instances_.insert(id);
                 mesh_selection_.clear();
                 tlas_dirty_ = true;
                 falloff_dirty_ = true;
@@ -763,7 +2009,6 @@ public:
 
         RenderStats stats = renderer_.render_scene(scene_, selected_instance_, render_cfg_);
 
-        // Restore canonical primary-pane state on scene_
         if (pane_id != 0) {
             scene_.camera = prev_cam;
             scene_.shading_mode = prev_shading;
@@ -790,6 +2035,13 @@ private:
         LinearBvh blas;
         std::vector<FaceId> tri_faces;
     };
+
+    const HalfEdgeMesh* active_mesh() const {
+        if (!selected_instance_) return nullptr;
+        const SceneInstance* inst = scene_.instances.get(*selected_instance_);
+        if (!inst) return nullptr;
+        return scene_.meshes.get(inst->mesh);
+    }
 
     void reset_panes() {
         Aabb b = scene_.visible_bounds();
@@ -833,7 +2085,11 @@ private:
     Falloff current_falloff_for_active() const {
         if (falloff_kind_ == FalloffKind::None) return Falloff::none();
         Vec3 center = Vec3::zero();
-        if (selected_instance_) {
+        GizmoFrame gf = compute_gizmo_frame(
+            scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+        if (gf.visible) {
+            center = gf.origin;
+        } else if (selected_instance_) {
             if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
                 if (const HalfEdgeMesh* m = scene_.meshes.get(inst->mesh)) {
                     center = m->bounds().transform(inst->transform.to_matrix()).center();
@@ -843,6 +2099,12 @@ private:
         if (falloff_kind_ == FalloffKind::Linear) {
             return Falloff::linear(center + Vec3{0.0f, radial_radius_ * 0.5f, 0.0f},
                                    center - Vec3{0.0f, radial_radius_ * 0.5f, 0.0f});
+        }
+        if (falloff_kind_ == FalloffKind::Cylindrical) {
+            return Falloff::cylindrical(center, radial_radius_);
+        }
+        if (falloff_kind_ == FalloffKind::SoftSelect) {
+            return Falloff::soft_select(center, radial_radius_);
         }
         return Falloff::radial(center, radial_radius_);
     }
@@ -931,12 +2193,18 @@ private:
     ScenePreset preset_ = ScenePreset::StudioShowcase;
     RenderGraphConfig render_cfg_{};
     ToolPipe tool_pipe_{};
-    FalloffKind falloff_kind_ = FalloffKind::Radial;
+    TransformToolMode transform_tool_ = TransformToolMode::Move;
+    FalloffKind falloff_kind_ = FalloffKind::None;
     float radial_radius_ = 1.4f;
     bool falloff_dirty_ = true;
 
     std::optional<InstanceId> selected_instance_;
+    std::unordered_set<InstanceId> selected_instances_;
     MeshSelection mesh_selection_;
+    std::unordered_map<std::string, std::pair<SelectionMode, MeshSelection>> selection_sets_;
+    std::unordered_map<MeshId, HalfEdgeMesh> subd_cages_;
+    ActiveGizmoDrag drag_{};
+
     bool overlay_dirty_ = true;
     UndoStack undo_stack_;
 
@@ -951,7 +2219,7 @@ private:
 } // namespace
 
 PYBIND11_MODULE(_matcad_core, m) {
-    m.doc() = "MatCAD C++20 Core Engine (HalfEdgeMesh, LinearBVH, ToolPipe, OBJ/STL/glTF I/O, Vulkan 1.3 & DirectX 12 Renderer)";
+    m.doc() = "MatCAD C++20 Core Engine (HalfEdgeMesh, Phase 2 Direct Modeling, Gizmos, Selection Engine, Vulkan 1.3 & DirectX 12)";
 
     m.def("available_backends", &EngineSession::available_backends,
           "Returns list of available GPU graphics backends ('vulkan', 'dx12').");
@@ -969,9 +2237,11 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("add_primitive", &EngineSession::add_primitive)
         .def("list_items", &EngineSession::list_items)
         .def("selected_item_id", &EngineSession::selected_item_id)
-        .def("select_item", &EngineSession::select_item)
+        .def("select_item", &EngineSession::select_item,
+             py::arg("raw_id"), py::arg("additive") = false)
         .def("set_item_visible", &EngineSession::set_item_visible)
         .def("set_item_position", &EngineSession::set_item_position)
+        .def("set_item_rotation", &EngineSession::set_item_rotation)
         .def("set_item_scale", &EngineSession::set_item_scale)
         .def("set_item_material", &EngineSession::set_item_material)
         .def("camera_orbit", &EngineSession::camera_orbit)
@@ -1000,16 +2270,64 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("get_grid_settings", &EngineSession::get_grid_settings)
         .def("set_viewport_bg", &EngineSession::set_viewport_bg)
         .def("get_viewport_bg", &EngineSession::get_viewport_bg)
+        // Tool Pipe & Workplane
         .def("set_selection_mode", &EngineSession::set_selection_mode)
+        .def("get_selection_mode", &EngineSession::get_selection_mode)
+        .def("set_transform_tool", &EngineSession::set_transform_tool)
+        .def("get_transform_tool", &EngineSession::get_transform_tool)
         .def("set_action_center", &EngineSession::set_action_center)
         .def("set_falloff", &EngineSession::set_falloff)
+        .def("set_symmetry", &EngineSession::set_symmetry)
+        .def("set_snapping", &EngineSession::set_snapping,
+             py::arg("mode"), py::arg("step") = 0.25f)
+        .def("align_workplane_to_selection", &EngineSession::align_workplane_to_selection)
+        .def("align_workplane_to_view", &EngineSession::align_workplane_to_view)
+        .def("reset_workplane", &EngineSession::reset_workplane)
+        .def("save_workplane", &EngineSession::save_workplane)
+        .def("restore_workplane", &EngineSession::restore_workplane)
+        .def("list_workplanes", &EngineSession::list_workplanes)
+        // Selection Toolset
         .def("clear_component_selection", &EngineSession::clear_component_selection)
         .def("selection_counts", &EngineSession::selection_counts)
+        .def("select_all", &EngineSession::select_all)
+        .def("invert_selection", &EngineSession::invert_selection)
+        .def("grow_selection", &EngineSession::grow_selection)
+        .def("shrink_selection", &EngineSession::shrink_selection)
+        .def("select_connected", &EngineSession::select_connected)
+        .def("select_loop", &EngineSession::select_loop)
+        .def("select_ring", &EngineSession::select_ring)
+        .def("select_between", &EngineSession::select_between)
+        .def("select_boundary", &EngineSession::select_boundary)
+        .def("convert_selection", &EngineSession::convert_selection)
+        .def("save_selection_set", &EngineSession::save_selection_set)
+        .def("restore_selection_set", &EngineSession::restore_selection_set)
+        .def("delete_selection_set", &EngineSession::delete_selection_set)
+        .def("list_selection_sets", &EngineSession::list_selection_sets)
+        .def("box_select", &EngineSession::box_select,
+             py::arg("pane_id"), py::arg("ndc_x0"), py::arg("ndc_y0"),
+             py::arg("ndc_x1"), py::arg("ndc_y1"), py::arg("aspect"),
+             py::arg("op") = "replace")
         .def("pick_at", &EngineSession::pick_at,
              py::arg("ndc_x"), py::arg("ndc_y"), py::arg("additive") = false)
         .def("pane_pick_at", &EngineSession::pane_pick_at,
              py::arg("pane_id"), py::arg("ndc_x"), py::arg("ndc_y"),
              py::arg("aspect"), py::arg("additive") = false)
+        // Interactive 3D Transform Gizmos
+        .def("get_gizmo_screen_data", &EngineSession::get_gizmo_screen_data)
+        .def("begin_gizmo_drag", &EngineSession::begin_gizmo_drag)
+        .def("update_gizmo_drag", &EngineSession::update_gizmo_drag,
+             py::arg("pane_id"), py::arg("ndc_x"), py::arg("ndc_y"),
+             py::arg("aspect"), py::arg("snap_override") = false)
+        .def("end_gizmo_drag", &EngineSession::end_gizmo_drag,
+             py::arg("commit") = true)
+        .def("begin_element_move", &EngineSession::begin_element_move)
+        .def("apply_numeric_transform", &EngineSession::apply_numeric_transform)
+        // Full Phase 2 Direct Modeling, Duplicate, Deform & Sub-D
+        .def("run_modeling_op", &EngineSession::run_modeling_op,
+             py::arg("op_name"), py::arg("params") = py::dict())
+        .def("toggle_subd_preview", &EngineSession::toggle_subd_preview,
+             py::arg("level") = 2)
+        // Legacy Nudge + Unified Undo/Redo + I/O + Render
         .def("nudge_selection", &EngineSession::nudge_selection)
         .def("undo", &EngineSession::undo)
         .def("redo", &EngineSession::redo)

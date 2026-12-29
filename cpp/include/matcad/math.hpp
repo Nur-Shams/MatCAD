@@ -123,9 +123,13 @@ struct Quat {
     static Quat from_rotation_x(float angle);
     static Quat from_rotation_y(float angle);
     static Quat from_rotation_z(float angle);
+    static Quat from_axis_angle(const Vec3& axis, float angle);
     static Quat from_euler_xyz(float rx, float ry, float rz);
 
     Quat normalized() const;
+    Quat conjugate() const { return {-x, -y, -z, w}; }
+    Vec3 rotate_vec3(const Vec3& v) const;
+    Vec3 to_euler_xyz() const;
     Quat operator*(const Quat& q) const;
     constexpr bool operator==(const Quat& o) const = default;
 };
@@ -145,6 +149,7 @@ struct Mat4 {
 
     static constexpr Mat4 identity() { return Mat4{}; }
     static Mat4 from_translation(const Vec3& t);
+    static Mat4 from_axis_angle(const Vec3& axis, float angle);
     static Mat4 from_scale_rotation_translation(const Vec3& s, const Quat& r, const Vec3& t);
     static Mat4 look_at_rh(const Vec3& eye, const Vec3& target, const Vec3& up);
     // Right-handed perspective with [0, 1] depth range (Vulkan / DirectX 12).

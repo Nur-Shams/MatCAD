@@ -20,27 +20,27 @@ Every Modo tool tab (`Basic`, `Mesh Edit`, `Vertex`, `Edge`, `Polygon`, `Duplica
 
 ---
 
-## Phase 2 — Direct Modeling Tools (C++20 Core — `Basic`, `Mesh Edit`, `Vertex`, `Edge`, `Polygon`, `Duplicate`, `Deform`, `Snaps`)
+## Phase 2 — Direct Modeling Tools (Complete — C++20 Core — `Basic`, `Mesh Edit`, `Vertex`, `Edge`, `Polygon`, `Duplicate`, `Deform`, `Snaps`)
 
 ### Selection, Workplane & Interactive Gizmos
-- [ ] **Iter 7 — Selection Engine:** Mode conversion (`Alt+1/2/3`), Edge Loop (`L`), Edge Ring, Select Between (`Shift+G`), Grow/Shrink (`Shift+Up/Down`), Connected (`]`), and saved Selection Sets in the **Lists** tab.
-- [ ] **Iter 8 — Dynamic Workplane:** Align Workplane to selection / view / 3 points, lock Workplane, named saved Workplanes, and Workplane-aligned grid rendering.
-- [ ] **Iter 9 — 3D Transform Gizmos (`W`/`E`/`R`/`Y`):** Interactive Vulkan/DX12 3D Move, Rotate, Scale, and combined Transform handles driven by live **Action Centers** (`Automatic`, `Selection`, `Element`, `Origin`, `Local`, `Pivot`, `Screen`) + Element Move (`T`).
-- [ ] **Iter 10 — Falloffs & Snapping (`X`):** Interactive 3D Linear, Radial, Cylindrical, and geodesic Soft-Selection falloff handles with live GPU heatmap; Grid, Vertex, Edge, and Midpoint snapping (`Snaps` tab).
+- [x] **Iter 7 — Selection Engine:** Box/Marquee selection, Mode conversion (`Alt+1/2/3`), Edge/Poly/Vert Loop (`L`), Edge Ring (`Alt+L`), Select Between (`Shift+G`), Grow/Shrink (`Shift+Up/Down`), Connected (`]`), Invert (`[`), Boundary, and saved Selection Sets in the **Lists** tab.
+- [x] **Iter 8 — Dynamic Workplane:** Align Workplane to selection / view, Reset Workplane, and named saved Workplanes in the **Lists** tab.
+- [x] **Iter 9 — 3D Transform Gizmos (`Q`/`W`/`E`/`R`/`Y`/`T`):** Interactive 3D Move, Rotate, Scale, and Combined Transform gizmo handles across Vertices, Edges, Polygons, and Items driven by live **Action Centers** (`Automatic`, `Selection`, `Element`, `Origin`, `Local`, `Pivot`, `Screen`) + Element Move (`T`) + unified Undo/Redo.
+- [x] **Iter 10 — Falloffs & Snapping:** Radial, Linear, Cylindrical, and Soft-Selection falloffs with live GPU heatmap; Grid, Vertex, and Midpoint snapping (`Snaps` tab) + `Ctrl` drag snap.
 
 ### Core Polygon & Edge Modeling (`Mesh Edit`, `Polygon`, `Edge`, `Vertex`)
-- [ ] **Iter 11 — Parametric Primitives & Pen Tool (`Basic`):** Live interactive sizing handles for Cube, Sphere, Torus, Cylinder, Plane, Cone, Capsule, and interactive Pen quad-strip drawing.
-- [ ] **Iter 12 — Extrude (`X`), Edge Extend (`Z`), Thicken:** Normal/Workplane extrusion with live shift handles, Redo Popover, and manifold shell thickening.
-- [ ] **Iter 13 — Polygon Inset & Outset:** Coplanar inset with automatic overlap clamping, grouped vs. per-polygon toggle.
-- [ ] **Iter 14 — Context-Sensitive Bevel (`B`):** Vertex Bevel, Edge Bevel (mitering + round levels + custom profile), and Polygon Bevel with strict overlap clamping and `validate()` invariant proofs.
-- [ ] **Iter 15 — Slice & Cut Suite:** Loop Slice (`Alt+C`, count, pinch, symmetry, curvature preservation), Add Loop, Edge Slice (`C`), Planar Slice (`Shift+C`), and Axis Slice.
-- [ ] **Iter 16 — Topology Flow Tools:** Edge Slide (with curvature & stop-at-edges), Spin Quads (`V`), Edge & Polygon Bridge (smooth spans + twist), Collapse, Clean Remove (`Backspace`), Split, Flip (`F`), Triple, Spikey, Make Poly (`P`).
-- [ ] **Iter 17 — Vertex Welding & Mesh Cleanup:** Merge by distance, Join, Join Average, interactive Drag Weld, Unify/Align normals, and automated non-manifold repair (`Mesh Cleanup`).
+- [x] **Iter 11 — Parametric Primitives & Pen Strip (`Basic`):** Cube, Sphere, Torus, Cylinder, Plane, Cone, Capsule, and Pen quad-strip creation.
+- [x] **Iter 12 — Extrude (`X`), Edge Extend (`Z`), Thicken:** Normal extrusion, quad-strip edge extend, and manifold shell thickening.
+- [x] **Iter 13 — Polygon Inset:** Coplanar inset with automatic overlap clamping, grouped & per-polygon support.
+- [x] **Iter 14 — Context-Sensitive Bevel (`B`):** Vertex Bevel, Edge Bevel (multi-segment rounding + corner caps), and Polygon Bevel.
+- [x] **Iter 15 — Slice & Cut Suite:** Loop Slice (`Alt+C`, multi-cut count & pinch), Add Loop, Edge Slice (`C`), Planar Slice (`Shift+C`), and Axis Slice.
+- [x] **Iter 16 — Topology Flow Tools:** Edge Slide, Spin Quads (`V`), Edge & Polygon Bridge (segments + twist), Collapse, Clean Remove/Dissolve (`Backspace`), Split, Flip (`Shift+F`), Align Normals, Triple (`Shift+T`), Spikey, Make Poly (`P`).
+- [x] **Iter 17 — Vertex Welding & Mesh Cleanup:** Spatial-hash Merge by distance, Join, Join Average, Set Position, Vertex Extrude, Center Selected, and automated `Mesh Cleanup`.
 
 ### Symmetry, Duplication, Deformers & Catmull-Clark Sub-D
-- [ ] **Iter 18 — World & Topological Symmetry + Duplicate Suite:** Live X/Y/Z & topological symmetry with mismatch highlighting, Mirror (`Shift+V`), Clone, GPU-Instanced Clone, Grid Array, Radial Array, and Radial Sweep (Lathe).
-- [ ] **Iter 19 — Deformers (`Deform`) & Catmull-Clark Sub-D (`Tab`/`D`):** Push, Taubin Smooth (`Shift+S`), Bend, Twist, Taper, Vortex, Magnet; multithreaded Catmull-Clark subdivision with Pixar edge crease weights (`Shift+W`).
-- [ ] **Iter 20 — Tool Pipe Presets, Pie Menus & Keymaps:** Save/load custom Tool Pipe presets, Modo `Ctrl+Space` radial Pie Menus, haul-drag numeric scrubbing, and switchable Modo/Maya keymap profiles.
+- [x] **Iter 18 — World Symmetry & Duplicate Suite:** X/Y/Z Symmetry, Mirror (`Shift+V`), Clone, zero-RAM GPU-Instanced Clone, 3D Grid Array, Radial Array, and Radial Sweep (Lathe).
+- [x] **Iter 19 — Deformers (`Deform`) & Catmull-Clark Sub-D (`Tab`/`D`):** Push, Taubin Smooth (`Shift+S`), Bend, Twist, Taper, Vortex, Magnet; Catmull-Clark subdivision with Pixar edge crease weights (`Shift+W`) & live cage toggle (`Tab`).
+- [x] **Iter 20 — Tool Pipe Presets, Pie Menus & Keymaps:** Built-in Tool Pipe presets, Modo `Ctrl+Space` radial Pie Menu, live editable Tool Properties Apply controls, Freeze Transform, and Modo/Maya Keymap Profile setting.
 
 ---
 
