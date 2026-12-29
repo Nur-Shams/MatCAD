@@ -45,7 +45,7 @@ def test_modo_tool_tabs_and_phase2_live():
 def test_splash_and_pie_menu(qapp):
     img = resolve_splash_image()
     assert img is not None and img.exists()
-    splash = MatCadSplashScreen(version="0.3.0")
+    splash = MatCadSplashScreen(version="0.3.1")
     splash.set_progress(0.65, "Testing splash progress...")
     pix = splash.grab()
     assert pix.width() == 760 and pix.height() == 428
@@ -162,10 +162,15 @@ def test_modo_maya_mainwindow_phase2_ui(qapp, tmp_path: Path):
     win.show()
     qapp.processEvents()
 
-    # Equal-width left rail & Selection toolset box in Basic tab
+    # Equal-width Blender-style vertical icon rail (30px rail, 26px buttons) & Selection toolset box in Basic tab
     widths = [b.width() for b in win.rail_buttons]
     assert len(widths) == len(MODO_TOOL_TABS)
-    assert all(w == widths[0] and w >= 78 for w in widths)
+    assert all(w == widths[0] and 24 <= w <= 34 for w in widths)
+    from PySide6.QtCore import Qt
+    for b, (tab_name, _) in zip(win.rail_buttons, MODO_TOOL_TABS):
+        assert b.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+        assert not b.icon().isNull()
+        assert tab_name in b.toolTip()
 
     basic_page = win._tool_pages.widget(0)
     boxes = basic_page.findChildren(QGroupBox, "ToolsetBox")
@@ -187,13 +192,18 @@ def test_modo_maya_mainwindow_phase2_ui(qapp, tmp_path: Path):
     win.render_visible_viewports()
     assert all(p.isVisible() for p in win.viewport_panes)
 
-    # Test independent Console Show/Hide
+    # Test independent Console Show/Hide (hidden by default to maximize viewport)
+    assert not win._bottom_drawer.isVisible()
+    assert not win._btn_toggle_cmd.isChecked()
+    assert not win._btn_toggle_py.isChecked()
+    win._set_cmd_history_visible(True)
+    assert win._bottom_drawer.isVisible() and win._bottom_drawer.count() == 1
+    win._set_python_script_visible(True)
+    assert win._bottom_drawer.isVisible() and win._bottom_drawer.count() == 2
     win._set_cmd_history_visible(False)
     assert win._bottom_drawer.isVisible() and win._bottom_drawer.count() == 1
     win._set_python_script_visible(False)
     assert not win._bottom_drawer.isVisible()
-    win._set_cmd_history_visible(True)
-    win._set_python_script_visible(True)
 
     # Test Preferences + Themes
     for theme_key in UI_THEMES:
@@ -218,3 +228,209 @@ def test_modo_maya_mainwindow_phase2_ui(qapp, tmp_path: Path):
     assert out_png.exists() and out_png.stat().st_size > 5000
 
     win.close()
+
+
+def test_14_fixes_and_improvements(qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QComboBox, QFrame, QToolButton
+    from matcad.icons import ensure_chevron_assets
+    from matcad.viewport_settings import ViewportSettingsDialog
+
+    win = MatCadMainWindow(backend="auto", preset="studio", shader_dir=resolve_shader_dir())
+    win.resize(1440, 860)
+    win.show()
+    qapp.processEvents()
+
+    # 1. Mode & Gizmo buttons use crisp non-null vector icons
+    for btn in list(win._mode_btns.values()) + list(win._gizmo_btns.values()):
+        assert not btn.icon().isNull(), f"Missing icon on {btn.toolTip()}"
+        assert btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+
+    # 2 & 8. Dropdown chevron PNG assets exist & QComboBox::down-arrow wired; Snap is a dropdown
+    chev_l, chev_b = ensure_chevron_assets()
+    assert chev_l.exists() and chev_b.exists()
+    assert "chevron_down_light.png" in win.styleSheet()
+    assert isinstance(win._snap_combo, QComboBox)
+    assert win._snap_combo.count() == 4
+
+    # 3. No top-level Presets menu; Help has Scene Presets; Modes bar has no preset/split controls
+    menu_titles = [a.text() for a in win._menu_bar.actions()]
+    assert "&Presets" not in menu_titles
+    help_act = next(a for a in win._menu_bar.actions() if a.text() == "&Help")
+    help_subtitles = [a.text() for a in help_act.menu().actions() if a.text()]
+    assert "Scene Presets" in help_subtitles
+    assert not hasattr(win, "_preset_combo")
+    assert not hasattr(win, "_vp_layout_btns")
+
+    # Zero orange hexes in active UI stylesheet & default selection color is light blue
+    ss_low = win.styleSheet().lower()
+    for bad_hex in ("#f0821e", "#d97218", "#ff8c1a"):
+        assert bad_hex not in ss_low, f"Unexpected orange hex {bad_hex} in stylesheet"
+    assert win.settings.selection_color.lower() == "#5cb8ff"
+
+    # Toolbar height matches top menu bar height & maximized viewport area at 1440x860
+    assert win._modes_bar.height() == win._top_bar.height()
+    assert not win._bottom_drawer.isVisible()
+    c0 = win.viewport_panes[0].canvas
+    assert c0.width() >= 1000 and c0.height() >= 740
+    # Blender-style Solid viewport shading mode present & renders cleanly
+    shading_keys = [win.viewport_panes[0]._shading_combo.itemData(i) for i in range(win.viewport_panes[0]._shading_combo.count())]
+    assert "solid" in shading_keys
+    win.viewport_panes[0].set_shading("solid")
+    win.render_visible_viewports()
+    win.viewport_panes[0].set_shading("pbr")
+
+    # Active viewport split icons visible ONLY on active pane; Grid/Fit use icons; Max removed; Settings gear present
+    win._set_viewport_layout("quad")
+    qapp.processEvents()
+    win._set_active_pane(1)
+    qapp.processEvents()
+    for p in win.viewport_panes:
+        assert not hasattr(p, "_btn_max")
+        assert hasattr(p, "_btn_settings") and not p._btn_settings.icon().isNull()
+        assert p._btn_grid.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+        assert not p._btn_grid.icon().isNull()
+        assert p._btn_fit.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+        assert not p._btn_fit.icon().isNull()
+        assert p._split_box.isVisible() == (p.pane_id == 1)
+
+    # 4. Per-viewport Settings dialog overrides pane 0 without touching pane 1
+    vs_dlg = ViewportSettingsDialog(
+        0,
+        win.session.get_pane_settings(0),
+        win.settings,
+        lambda ovr: win.session.set_pane_settings(0, ovr),
+        lambda: win.session.reset_pane_settings(0),
+        win,
+    )
+    vs_dlg._g_disp.setChecked(True)
+    vs_dlg._spin_vert.setValue(11.5)
+    vs_dlg._spin_edge.setValue(3.4)
+    vs_dlg._chk_aa.setChecked(False)
+    vs_dlg._apply()
+    p0_s = win.session.get_pane_settings(0)
+    p1_s = win.session.get_pane_settings(1)
+    assert p0_s["use_local_display"] is True
+    assert p0_s["vertex_point_size"] == pytest.approx(11.5)
+    assert p0_s["edge_thickness"] == pytest.approx(3.4)
+    assert p0_s["edge_antialiasing"] is False
+    assert p1_s["use_local_display"] is False
+    assert p1_s["vertex_point_size"] != pytest.approx(11.5)
+    vs_dlg.close()
+
+    # 5 & 6. Item mode selection highlight + Vertex-only picking (never switches items)
+    win.session.load_preset("studio")
+    win._set_selection_mode("item")
+    sel_id = win.session.selected_item_id()
+    assert sel_id is not None
+    items = win.session.list_items()
+    assert any(it["selected"] for it in items)
+
+    win._set_selection_mode("vertex")
+    active_before = win.session.selected_item_id()
+    # Click across far corner / empty space — must NOT switch active item in Vertex mode
+    win.session.pane_pick_at(0, 0.95, 0.95, 16.0 / 9.0, False, 1280.0, 720.0)
+    assert win.session.selected_item_id() == active_before
+    win.render_visible_viewports()
+
+    # Global display settings roundtrip including FXAA toggle
+    gs = win.settings.copy()
+    gs.vertex_point_size = 8.0
+    gs.edge_thickness = 2.5
+    gs.edge_antialiasing = True
+    win._apply_settings(gs, allow_backend_switch=False)
+    gd = win.session.get_global_display_settings()
+    assert gd["vertex_point_size"] == pytest.approx(8.0)
+    assert gd["edge_thickness"] == pytest.approx(2.5)
+    assert gd["edge_antialiasing"] is True
+
+    # 7. Layout bar no longer has Pie / Preferences / Commands buttons
+    layout_bar = win.findChild(QFrame, "ModoLayoutBar")
+    assert layout_bar is not None
+    lb_texts = [b.text() for b in layout_bar.findChildren(QToolButton)]
+    for removed in ("Pie (Ctrl+Space)", "Preferences", "Commands"):
+        assert removed not in lb_texts
+
+    # 10. Dedicated layouts (Topology / UV / Paint / Shading / Setup / Animate / Render)
+    win._switch_modo_layout("uv", "UV")
+    qapp.processEvents()
+    assert win._layout_btns["uv"].isChecked()
+    assert win._uv_pane.isVisible()
+    proj = win.session.project_active_mesh_uvs("box")
+    assert proj["ok"] is True
+    win._uv_pane.refresh_uvs()
+    assert len(win.session.get_active_mesh_uvs()["edges"]) > 0
+
+    win._switch_modo_layout("animate", "Deform")
+    qapp.processEvents()
+    assert win._layout_btns["animate"].isChecked()
+    assert win._animate_bar.isVisible() and not win._uv_pane.isVisible()
+    aid = win.session.selected_item_id()
+    win._animate_bar.set_frame(1)
+    win.session.set_item_position(aid, 0.0, 0.0, 0.0)
+    win._animate_bar.set_keyframe_for_selected()
+    win._animate_bar.set_frame(11)
+    win.session.set_item_position(aid, 4.0, 2.0, 0.0)
+    win._animate_bar.set_keyframe_for_selected()
+    win._animate_bar.set_frame(6)
+    mid_item = next(it for it in win.session.list_items() if it["id"] == aid)
+    assert mid_item["position"][0] == pytest.approx(2.0, abs=1e-3)
+    assert mid_item["position"][1] == pytest.approx(1.0, abs=1e-3)
+
+    win._switch_modo_layout("render", "Basic")
+    qapp.processEvents()
+    assert win._render_bar.isVisible() and not win._animate_bar.isVisible()
+
+    win._switch_modo_layout("paint", "Sculpt")
+    qapp.processEvents()
+    assert win._paint_bar.isVisible() and not win._render_bar.isVisible()
+
+    win._switch_modo_layout("topology", "Mesh Edit")
+    assert win.session.get_selection_mode() == "edge"
+    win._switch_modo_layout("model", "Basic")
+
+    # 12. Interactive Tool Handle begin -> drag -> cancel (reverts) -> begin -> commit (pushes undo)
+    win.session.load_preset("cube")
+    win._set_selection_mode("polygon")
+    win.session.select_all()
+    base_faces = win.session.list_items()[0]["faces"]
+    start_res = win.session.begin_interactive_tool("poly.bevel", {"shift": 0.12, "inset": 0.06, "group": False})
+    assert start_res["ok"] is True and win.session.is_interactive_tool_active()
+    hdata = win.session.get_tool_handle_screen_data(0, 1280.0, 720.0)
+    assert hdata["visible"] is True and hdata["has_primary"] is True
+    assert win.session.begin_tool_handle_drag(0, "haul", 0.0, 0.0, 16.0 / 9.0)
+    dres = win.session.update_tool_handle_drag(0, 0.15, 0.0, 16.0 / 9.0, False)
+    assert dres["ok"] is True
+    assert win.session.end_tool_handle_drag()["ok"] is True
+    assert win.session.list_items()[0]["faces"] > base_faces
+
+    # Cancel reverts completely
+    assert win.session.cancel_interactive_tool()["ok"] is True
+    assert not win.session.is_interactive_tool_active()
+    assert win.session.list_items()[0]["faces"] == base_faces
+
+    # Commit pushes onto undo stack
+    win.session.select_all()
+    assert win.session.begin_interactive_tool("poly.bevel", {"shift": 0.1, "inset": 0.05, "group": False})["ok"]
+    undo_before = win.session.undo_depth()
+    assert win.session.commit_interactive_tool()["ok"] is True
+    assert win.session.undo_depth() == undo_before + 1
+    assert win.session.list_items()[0]["faces"] > base_faces
+
+    # 14. Frameless window chrome & unified single-row top bar (menus | layout tabs | min/max/close)
+    assert bool(win.windowFlags() & Qt.WindowType.FramelessWindowHint)
+    for attr in ("_btn_win_min", "_btn_win_max", "_btn_win_close"):
+        b = getattr(win, attr)
+        assert not b.icon().isNull()
+    assert win._layout_bar.parent() is win._top_bar
+    assert win._menu_bar.parent() is win._top_bar
+    assert win._win_ctrl.parent() is win._top_bar
+    assert win._menu_bar.geometry().right() < win._layout_bar.geometry().left()
+    assert win._layout_bar.geometry().right() < win._win_ctrl.geometry().left()
+    ext_btn = win._menu_bar.findChild(QToolButton, "qt_menubar_ext_button")
+    assert ext_btn is None or not ext_btn.isVisible()
+    for act in win._menu_bar.actions():
+        assert win._menu_bar.actionGeometry(act).bottom() <= win._menu_bar.height(), act.text()
+
+    win.close()
+

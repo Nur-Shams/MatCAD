@@ -14,7 +14,7 @@ layout(location = 0) out vec4 out_color;
 
 void main() {
     vec4 clip = frame.view_proj * vec4(in_position, 1.0);
-    clip.z -= 0.00035 * clip.w;
+    clip.z -= 0.0005 * clip.w;
     gl_Position = clip;
     out_color = in_color;
 }

@@ -83,7 +83,7 @@ class ModoPieMenu(QDialog):
         painter.drawEllipse(QPointF(cx, cy), radius + 38.0, radius + 38.0)
 
         # Center hub
-        painter.setPen(QPen(QColor(240, 130, 30, 220), 1.6))
+        painter.setPen(QPen(QColor(92, 184, 255, 220), 1.6))
         painter.setBrush(QColor(32, 34, 40, 240))
         painter.drawEllipse(QPointF(cx, cy), 30.0, 30.0)
         hub_font = QFont("Segoe UI", 8)
@@ -103,13 +103,13 @@ class ModoPieMenu(QDialog):
 
             is_hot = i == self._hovered
             if is_hot:
-                painter.setPen(QPen(QColor(240, 130, 30, 220), 2.0))
+                painter.setPen(QPen(QColor(92, 184, 255, 220), 2.0))
                 painter.drawLine(QPointF(cx, cy), QPointF(px, py))
 
             bw, bh = 88.0, 24.0
             pill = QRectF(px - bw * 0.5, py - bh * 0.5, bw, bh)
-            painter.setPen(QPen(QColor(245, 152, 56) if is_hot else QColor(78, 84, 96), 1.2))
-            painter.setBrush(QColor(217, 114, 24, 235) if is_hot else QColor(42, 45, 53, 235))
+            painter.setPen(QPen(QColor(126, 196, 248) if is_hot else QColor(78, 84, 96), 1.2))
+            painter.setBrush(QColor(59, 109, 156, 235) if is_hot else QColor(42, 45, 53, 235))
             painter.drawRoundedRect(pill, 4.0, 4.0)
             painter.setPen(QColor(255, 255, 255) if is_hot else QColor(218, 222, 230))
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)

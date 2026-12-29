@@ -5,6 +5,11 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 camera_pos_exposure;
     vec4 key_light_dir_intensity;
     vec4 key_light_color_mode;
+    vec4 grid_params_0;
+    vec4 grid_params_1;
+    vec4 shading_color_override;
+    vec4 wire_sel_color;
+    vec4 selection_color;
 } frame;
 
 layout(push_constant) uniform MaterialPush {
@@ -53,18 +58,42 @@ void main() {
 
     vec3 color = vec3(0.0);
 
-    if (mode > 0.5 && mode < 1.5) {
+    if (mode > 3.5) {
+        // Blender-style Solid viewport shader (camera-attached studio lighting + subtle edge/silhouette shading)
+        vec3 cam_up_ref = (abs(v.y) > 0.98) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+        vec3 cam_right = normalize(cross(cam_up_ref, v));
+        vec3 cam_up = normalize(cross(v, cam_right));
+        vec3 nv = vec3(dot(n, cam_right), dot(n, cam_up), dot(n, v));
+
+        vec3 key_v = normalize(vec3(-0.38, 0.78, 0.50));
+        vec3 fill_v = normalize(vec3(0.65, 0.18, 0.74));
+        float d_key = max(dot(nv, key_v), 0.0);
+        float d_fill = max(dot(nv, fill_v), 0.0);
+        float hemi = mix(0.32, 0.50, nv.y * 0.5 + 0.5);
+        float spec = pow(max(dot(nv, normalize(key_v + vec3(0.0, 0.0, 1.0))), 0.0), 22.0) * 0.028;
+
+        vec3 base_solid = (frame.shading_color_override.w > 0.5)
+            ? pow(clamp(frame.shading_color_override.rgb, vec3(0.0), vec3(1.0)), vec3(2.2)) * 0.55
+            : vec3(0.180, 0.183, 0.188);
+        vec3 lit = vec3(hemi) + vec3(0.56, 0.56, 0.55) * d_key + vec3(0.28, 0.29, 0.31) * d_fill;
+        float sil = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 4.0);
+        float edge_ao = clamp(length(fwidth(n)) * 0.35, 0.0, 1.0);
+        color = base_solid * lit * (1.0 - 0.14 * sil - 0.10 * edge_ao) + vec3(spec);
+    } else if (mode > 0.5 && mode < 1.5) {
         vec3 fill_dir = normalize(vec3(0.6, 0.35, -0.7));
         float wrap_key = clamp((dot(n, l) + 0.35) / 1.35, 0.0, 1.0);
         float wrap_fill = max(dot(n, fill_dir), 0.0) * 0.28;
         float rim = pow(1.0 - n_dot_v, 3.0) * 0.22;
         float spec = pow(n_dot_h, 36.0) * 0.14;
-        vec3 clay = vec3(0.54, 0.51, 0.48);
+        vec3 clay = frame.shading_color_override.rgb;
         vec3 hemi = mix(vec3(0.07, 0.08, 0.10), vec3(0.24, 0.25, 0.28), n.y * 0.5 + 0.5);
         color = clay * (hemi + vec3(1.05, 1.01, 0.96) * wrap_key + vec3(0.70, 0.80, 0.98) * wrap_fill)
             + vec3(spec + rim);
     } else {
         vec3 albedo = material.base_color.rgb;
+        if (frame.shading_color_override.w > 0.5) {
+            albedo = mix(albedo, frame.shading_color_override.rgb, 0.65);
+        }
         float metallic = clamp(material.params.x, 0.0, 1.0);
         float roughness = clamp(material.params.y, 0.04, 1.0);
         vec3 f0 = mix(vec3(0.04), albedo, metallic);
@@ -105,8 +134,13 @@ void main() {
     }
 
     if (in_inst_selected > 0.5) {
-        float rim = pow(1.0 - n_dot_v, 2.5);
-        color = mix(color, vec3(1.0, 0.52, 0.10), 0.08 + 0.38 * rim);
+        float rim = pow(1.0 - n_dot_v, 2.2);
+        vec3 sel_col = frame.selection_color.rgb;
+        if (frame.selection_color.w > 0.5) {
+            color = mix(color, sel_col, clamp(0.14 + 0.52 * rim, 0.0, 0.72));
+        } else if (mode < 3.5) {
+            color = mix(color, sel_col, clamp(0.05 + 0.18 * rim, 0.0, 0.28));
+        }
     }
 
     float exposure = max(frame.camera_pos_exposure.w, 0.05);

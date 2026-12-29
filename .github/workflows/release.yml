@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to create or update"
         required: true
-        default: "v0.2.1"
+        default: "v0.3.1"
         type: string
 
 permissions:
@@ -99,16 +99,16 @@ jobs:
             TAG_NAME="${INPUT_TAG}"
           fi
           NOTES=$(printf '%s\n' \
-            "MatCAD ${TAG_NAME} — Phase 2 Complete: Interactive 3D Transform Gizmos, Full Selection Toolset, and C++20 Direct-Modeling Suite (Windows .exe)." \
+            "MatCAD ${TAG_NAME} — Blender-Style Solid Viewport Shader, Interactive 3D Tool Handles, Maximized Viewport UI & Grid Polish (Windows .exe)." \
             "" \
             "### Download" \
             "- **MatCAD.exe** — Standalone Windows x86_64 executable (Qt 6.10.3 + C++20 + Vulkan 1.3 primary & DirectX 12 option; no Python install required)" \
             "" \
-            "### Highlights in ${TAG_NAME} (Phase 2 Complete)" \
-            "- **Interactive 3D Transform Gizmos (Q/W/E/R/Y/T):** Live Move (W), Rotate (E), Scale (R), Combined Move+Rotate+Scale (Y), and Element Move (T) gizmos working seamlessly across **Vertices, Edges, Polygons, and Items** with Action Centers, Falloffs, Grid Snapping, live numeric drag HUD, and unified Undo/Redo." \
-            "- **Complete Selection Toolset & Standard Shortcuts:** Click pick, Marquee Box Select (LMB drag; Shift=Add, Ctrl=Subtract), Select All (Ctrl+A), Invert ([), Loop (L), Ring (Alt+L), Grow/Shrink (Shift+Up/Down), Connected (]), Between (Shift+G), Boundary, Mode Conversion (Alt+1/2/3), and Saved Selection Sets." \
-            "- **Full C++20 Direct-Modeling Suite:** Cone/Capsule/Pen primitives, Extrude (X), Edge Extend (Z), Thicken, Inset, Context-Sensitive Vertex/Edge/Polygon Bevel (B), Loop Slice (Alt+C), Planar/Axis/Edge Slice, Edge Slide, Spin Quads (V), Bridge, Collapse, Remove/Dissolve (Backspace), Split, Flip/Align, Triple, Spikey, Merge/Join/Cleanup, Mirror (Shift+V), GPU Instance Clone, Grid/Radial Array, Radial Sweep, Push/Smooth/Bend/Twist/Taper/Vortex/Magnet deformers, and Catmull-Clark Sub-D (D / Tab preview / Shift+W Edge Crease)." \
-            "- **Workflow Polish:** Dynamic Workplane alignment & saving, Tool Pipe Presets, Modo Radial Pie Menu (Ctrl+Space), Item Rotation Channel Box, and Modo/Maya Keymap Profile.")
+            "### Highlights in ${TAG_NAME}" \
+            "- **Solid (Blender) Viewport Style:** New camera-attached matte studio Solid shader with crisp near-black sharp/creased/boundary polygon edges (cubes & cylinder caps get razor-sharp dark edges while smooth curved surfaces stay clean) and tightened depth bias." \
+            "- **Maximized Viewport & Frameless Chrome:** Single-row 26px top menu bar with centered workspace tabs (\`Model..Layout\`) and top-right Min/Max/Close icons, exact-matched 26px modes toolbar with 14px monochrome icons, Blender-style 30px vertical tool icon rail, icon-only \`Grid\`/\`Fit\`/split/settings viewport buttons, compact side docks, and Command History / Python Console hidden by default." \
+            "- **Calm Sky-Blue Palette & Grid Hierarchy:** All UI icons converted to monochrome grayscale with subtle sky-blue active accents (zero orange), linearized sky-blue selection highlights, and 3-tier grid hierarchy (Red X / Green Z primary axes > faded secondary square boundaries > subtle minor lines)." \
+            "- **Interactive 3D Tool Handles & Dedicated Layouts:** Live draggable 3D handles with Enter=OK / Esc=Cancel for modeling tools, per-viewport Display/FXAA/Color/Grid override dialog, strict Vertex-only picking, and dedicated UV Editor, Animate Timeline, Paint, and Render layout panels.")
 
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/MatCAD.exe --repo "${GITHUB_REPOSITORY}" --clobber

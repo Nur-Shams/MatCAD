@@ -38,11 +38,11 @@ UI_THEMES: dict[str, dict[str, str]] = {
         "btn_pressed": "#2c2c31",
         "btn_live_bg": "#43434b",
         "btn_planned_bg": "#35353b",
-        "accent": "#f0821e",
-        "accent_dark": "#d97218",
-        "accent_light": "#f59438",
-        "selection": "#3b6ea5",
-        "selection_light": "#5285a6",
+        "accent": "#5ea8e6",
+        "accent_dark": "#3b6d9c",
+        "accent_light": "#7ec0f5",
+        "selection": "#3b6d9c",
+        "selection_light": "#5ea8e6",
         "input_bg": "#232327",
         "rail_bg": "#242428",
         "rail_btn": "#2a2a2f",
@@ -118,28 +118,61 @@ UI_THEMES: dict[str, dict[str, str]] = {
 
 def get_ui_stylesheet(theme_key: str = "modo_charcoal") -> str:
     """Generates a complete minimal-sizing DCC stylesheet for the chosen UI theme."""
+    from .icons import ensure_chevron_assets
+
     p = UI_THEMES.get(theme_key, UI_THEMES["modo_charcoal"])
+    chev_light, chev_bright = ensure_chevron_assets()
+    chev_url = chev_light.as_posix()
+    chev_hover_url = chev_bright.as_posix()
+    chev_up_url = (chev_light.parent / "chevron_up_light.png").as_posix()
+    chev_up_hover_url = (chev_light.parent / "chevron_up_bright.png").as_posix()
     return f"""
-/* === Global Base: {p['label']} (Minimal DCC Sizing) === */
+/* === Global Base: {p['label']} (Minimal DCC Sizing — Maximized Viewport) === */
 QMainWindow, QDialog, QWidget {{
     background-color: {p['bg']};
     color: {p['text']};
     font-family: "Segoe UI", "Inter", "Noto Sans", sans-serif;
-    font-size: 11px;
+    font-size: 10px;
 }}
 
-/* === Top Menu Bar (Compact 21px) === */
+/* === Unified Single-Row Frameless Top Bar (Menu + Centered Tabs + Window Controls) === */
+QFrame#TopTitleMenuBar {{
+    background-color: {p['bg_dark']};
+    border-bottom: 1px solid {p['border_dark']};
+    min-height: 25px;
+    max-height: 25px;
+}}
+QFrame#TopTitleMenuBar QMenuBar {{
+    background-color: transparent;
+    color: {p['text']};
+    border: none;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
+    max-height: 23px;
+    font-size: 10.5px;
+}}
+QFrame#TopTitleMenuBar QMenuBar::item {{
+    background: transparent;
+    padding: 2px 5px;
+    margin: 0px;
+    border-radius: 2px;
+}}
+QFrame#TopTitleMenuBar QMenuBar::item:selected {{
+    background-color: {p['btn_hover']};
+    color: {p['text_bright']};
+}}
 QMenuBar {{
     background-color: {p['bg_dark']};
     color: {p['text']};
     border-bottom: 1px solid {p['border_dark']};
     padding: 0px 4px;
     min-height: 21px;
-    font-size: 11px;
+    font-size: 10.5px;
 }}
 QMenuBar::item {{
     background: transparent;
-    padding: 2px 7px;
+    padding: 2px 5px;
     border-radius: 2px;
 }}
 QMenuBar::item:selected {{
@@ -151,10 +184,10 @@ QMenu {{
     color: {p['text']};
     border: 1px solid {p['border_light']};
     padding: 3px 0px;
-    font-size: 11px;
+    font-size: 10.5px;
 }}
 QMenu::item {{
-    padding: 3px 20px 3px 12px;
+    padding: 3px 18px 3px 10px;
 }}
 QMenu::item:selected {{
     background-color: {p['selection']};
@@ -166,12 +199,12 @@ QMenu::separator {{
     margin: 3px 6px;
 }}
 
-/* === Modo Top Layout Switcher Strip (21px) === */
+/* === Workspace Layout Tabs (Centered inside Top Menu Bar) === */
 QFrame#ModoLayoutBar {{
-    background-color: {p['bg_strip']};
-    border-bottom: 1px solid {p['border_dark']};
-    min-height: 21px;
-    max-height: 21px;
+    background-color: transparent;
+    border: none;
+    min-height: 23px;
+    max-height: 24px;
 }}
 QToolButton#LayoutTabBtn {{
     background-color: transparent;
@@ -179,10 +212,11 @@ QToolButton#LayoutTabBtn {{
     border: none;
     border-bottom: 2px solid transparent;
     border-radius: 0px;
-    padding: 2px 9px;
-    font-size: 10.5px;
+    padding: 1px 6px;
+    font-size: 10px;
     font-weight: 600;
-    min-height: 18px;
+    min-height: 21px;
+    max-height: 23px;
 }}
 QToolButton#LayoutTabBtn:hover {{
     color: {p['text_bright']};
@@ -194,18 +228,38 @@ QToolButton#LayoutTabBtn:checked {{
     border-bottom: 2px solid {p['accent']};
 }}
 
-/* === Modo Modes Toolbar === */
+/* === Modo Modes Toolbar (Exact Same Height as Top Menu Bar) === */
 QToolBar#ModoModesBar {{
     background-color: {p['bg_alt']};
     border-bottom: 1px solid {p['border_dark']};
     spacing: 2px;
-    padding: 2px 5px;
+    padding: 0px 4px;
     min-height: 25px;
+    max-height: 25px;
 }}
 QToolBar#ModoModesBar::separator {{
     width: 1px;
     background: {p['border_light']};
-    margin: 3px 4px;
+    margin: 4px 3px;
+}}
+QToolBar#ModoModesBar QLabel {{
+    font-size: 10px;
+    color: {p['text_muted']};
+}}
+QToolBar#ModoModesBar QComboBox {{
+    min-height: 16px;
+    max-height: 18px;
+    font-size: 10px;
+    padding: 0px 16px 0px 5px;
+}}
+QToolBar#ModoModesBar QComboBox::drop-down {{
+    width: 15px;
+}}
+QToolBar#ModoModesBar QToolButton {{
+    min-height: 16px;
+    max-height: 19px;
+    font-size: 10px;
+    padding: 0px 5px;
 }}
 
 /* === Minimal Compact Buttons === */
@@ -215,9 +269,9 @@ QToolButton, QPushButton {{
     border: 1px solid {p['border_light']};
     border-bottom-color: {p['border_dark']};
     border-radius: 2px;
-    padding: 1px 6px;
-    min-height: 18px;
-    font-size: 10.5px;
+    padding: 1px 5px;
+    min-height: 17px;
+    font-size: 10px;
 }}
 QToolButton:hover, QPushButton:hover {{
     background-color: {p['btn_hover']};
@@ -234,38 +288,69 @@ QToolButton:checked, QPushButton:checked {{
     font-weight: 600;
 }}
 
-/* Mode buttons (Vert / Edge / Poly / Item) */
-QToolButton#ModeBtn {{
-    padding: 1px 8px;
-    min-height: 19px;
-    font-weight: 600;
+/* Mode & Gizmo Icon buttons (Vert / Edge / Poly / Item, Q / W / E / R / Y / T) */
+QToolButton#ModeBtn, QToolButton#IconModeBtn, QToolButton#IconGizmoBtn {{
+    padding: 0px;
+    min-width: 21px;
+    max-width: 23px;
+    min-height: 18px;
+    max-height: 19px;
+    border-radius: 2px;
 }}
-QToolButton#ModeBtn:checked {{
+QToolButton#IconModeBtn:checked {{
     background-color: {p['accent_dark']};
-    border-color: {p['accent_light']};
-    color: {p['text_bright']};
+    border: 1px solid {p['accent_light']};
+}}
+QToolButton#IconGizmoBtn:checked {{
+    background-color: {p['selection']};
+    border: 1px solid {p['selection_light']};
 }}
 
-/* Viewport Layout Switcher Buttons (Single / Dual / Quad) */
-QToolButton#VpLayoutBtn {{
-    padding: 1px 7px;
-    min-height: 18px;
-    font-size: 10px;
-    font-weight: 600;
+/* Frameless Window Chrome Controls (Top-Right MenuBar Corner) */
+QToolButton#WinCtrlBtn, QToolButton#WinCloseBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 22px;
+    max-height: 24px;
+    padding: 0px;
 }}
-QToolButton#VpLayoutBtn:checked {{
+QToolButton#WinCtrlBtn:hover {{
+    background-color: {p['btn_hover']};
+}}
+QToolButton#WinCloseBtn:hover {{
+    background-color: #c42b1c;
+}}
+
+/* Viewport Icon Buttons (Grid / Fit / Split Switcher / Per-Viewport Settings Gear) */
+QToolButton#VpIconBtn, QToolButton#VpSplitIconBtn, QToolButton#VpSettingsBtn {{
+    background-color: {p['btn_bg']};
+    border: 1px solid {p['border']};
+    border-radius: 2px;
+    min-width: 19px;
+    max-width: 21px;
+    min-height: 15px;
+    max-height: 16px;
+    padding: 0px;
+}}
+QToolButton#VpIconBtn:hover, QToolButton#VpSplitIconBtn:hover, QToolButton#VpSettingsBtn:hover {{
+    background-color: {p['btn_hover']};
+    border-color: {p['selection_light']};
+}}
+QToolButton#VpIconBtn:checked, QToolButton#VpSplitIconBtn:checked {{
     background-color: {p['selection']};
     border-color: {p['selection_light']};
-    color: {p['text_bright']};
 }}
 
 /* Active vs Planned Tool Palette Buttons */
 QPushButton#ToolBtn {{
     text-align: left;
-    padding: 2px 6px;
-    min-height: 19px;
-    max-height: 21px;
-    font-size: 10.5px;
+    padding: 1px 3px;
+    min-height: 16px;
+    max-height: 18px;
+    font-size: 9.5px;
 }}
 QPushButton#ToolBtn[live="true"] {{
     background-color: {p['btn_live_bg']};
@@ -299,32 +384,58 @@ QPushButton#DropToolBtn {{
     border-color: {p['selection_light']};
     color: {p['text_bright']};
     font-weight: 600;
-    padding: 1px 7px;
+    padding: 1px 6px;
+    min-height: 16px;
+    font-size: 9.5px;
 }}
 QPushButton#DropToolBtn:hover {{
     background-color: {p['selection_light']};
 }}
+QPushButton#ToolOkBtn {{
+    background-color: {p['accent_dark']};
+    border: 1px solid {p['accent_light']};
+    color: {p['text_bright']};
+    font-weight: 700;
+    padding: 1px 6px;
+    min-height: 19px;
+    font-size: 9.5px;
+}}
+QPushButton#ToolOkBtn:hover {{
+    background-color: {p['accent']};
+}}
+QPushButton#ToolCancelBtn {{
+    background-color: {p['btn_bg']};
+    border: 1px solid {p['border_light']};
+    color: {p['text']};
+    font-weight: 600;
+    padding: 1px 6px;
+    min-height: 19px;
+    font-size: 9.5px;
+}}
+QPushButton#ToolCancelBtn:hover {{
+    background-color: #7a2e2e;
+    border-color: #c95c5c;
+    color: #ffffff;
+}}
 
-/* === Far-Left Modo Vertical Tool Tab Rail (Equal-width 82px Edge-to-Edge) === */
+/* === Far-Left Blender-Style Vertical Tool Icon Strip (30px) === */
 QFrame#ModoToolRail {{
     background-color: {p['rail_bg']};
     border-right: 1px solid {p['border_dark']};
-    min-width: 82px;
-    max-width: 82px;
+    min-width: 30px;
+    max-width: 30px;
 }}
 QToolButton#ModoRailTab {{
-    background-color: {p['rail_btn']};
+    background-color: transparent;
     color: {p['text_muted']};
     border: none;
-    border-bottom: 1px solid {p['border_dark']};
-    border-left: 3px solid transparent;
-    border-radius: 0px;
-    padding: 4px 5px;
-    text-align: left;
-    font-size: 10.5px;
-    font-weight: 600;
-    min-height: 21px;
-    max-height: 23px;
+    border-left: 2px solid transparent;
+    border-radius: 3px;
+    padding: 0px;
+    min-width: 26px;
+    max-width: 30px;
+    min-height: 24px;
+    max-height: 26px;
 }}
 QToolButton#ModoRailTab:hover {{
     background-color: {p['rail_hover']};
@@ -333,7 +444,7 @@ QToolButton#ModoRailTab:hover {{
 QToolButton#ModoRailTab:checked {{
     background-color: {p['rail_checked']};
     color: {p['text_bright']};
-    border-left: 3px solid {p['accent']};
+    border-left: 2px solid {p['accent']};
 }}
 
 /* === Docked Panels & Section Headers === */
@@ -350,55 +461,55 @@ QLabel#PanelHeader {{
     background-color: {p['panel_hdr']};
     color: {p['text']};
     border-bottom: 1px solid {p['border_dark']};
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.5px;
     text-transform: uppercase;
-    padding: 3px 6px;
+    padding: 2px 5px;
 }}
 QLabel#SubHeader {{
     color: {p['text_muted']};
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.5px;
-    padding: 2px 2px 1px 2px;
+    letter-spacing: 0.4px;
+    padding: 1px 2px;
 }}
 QLabel#HintLabel {{
     color: {p['text_muted']};
-    font-size: 10px;
+    font-size: 9.5px;
 }}
 
 /* === Standard GroupBox & Toolset Group Boundary Box === */
 QGroupBox {{
     border: 1px solid {p['border']};
     border-radius: 3px;
-    margin-top: 8px;
-    padding: 6px 5px 5px 5px;
+    margin-top: 7px;
+    padding: 5px 4px 4px 4px;
     background-color: {p['toolset_bg']};
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
     color: {p['text']};
 }}
 QGroupBox::title {{
     subcontrol-origin: margin;
     left: 6px;
-    padding: 0 4px;
+    padding: 0 3px;
 }}
 QGroupBox#ToolsetBox {{
     border: 1px solid {p['toolset_border']};
     border-radius: 3px;
-    margin-top: 9px;
-    padding: 7px 4px 5px 4px;
+    margin-top: 7px;
+    padding: 5px 3px 3px 3px;
     background-color: {p['toolset_bg']};
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
     color: {p['text']};
 }}
 QGroupBox#ToolsetBox::title {{
     subcontrol-origin: margin;
-    left: 7px;
-    padding: 0 4px;
+    left: 6px;
+    padding: 0 3px;
     background-color: {p['bg_alt']};
 }}
 
@@ -413,13 +524,24 @@ QFrame#ViewportPane[active="true"] {{
 QFrame#ViewportBar {{
     background-color: {p['panel_hdr']};
     border-bottom: 1px solid {p['border_dark']};
-    min-height: 21px;
-    max-height: 21px;
+    min-height: 20px;
+    max-height: 20px;
 }}
-QFrame#ViewportBar QComboBox, QFrame#ViewportBar QToolButton {{
-    min-height: 16px;
-    max-height: 17px;
-    font-size: 10px;
+QFrame#ViewportBar QComboBox {{
+    min-height: 15px;
+    max-height: 16px;
+    font-size: 9.5px;
+    padding: 0px 16px 0px 4px;
+}}
+QFrame#ViewportBar QComboBox::drop-down {{
+    width: 14px;
+    border-left: 1px solid {p['border_light']};
+    background-color: {p['btn_bg']};
+}}
+QFrame#ViewportBar QToolButton {{
+    min-height: 15px;
+    max-height: 16px;
+    font-size: 9.5px;
     padding: 0px 4px;
 }}
 
@@ -432,13 +554,13 @@ QTabWidget::pane {{
 QTabBar::tab {{
     background-color: {p['bg_dark']};
     color: {p['text_muted']};
-    padding: 3px 8px;
+    padding: 2px 6px;
     border: 1px solid {p['border_dark']};
     border-bottom: none;
     margin-right: 1px;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
-    min-height: 17px;
+    min-height: 15px;
 }}
 QTabBar::tab:hover {{
     background-color: {p['bg_alt']};
@@ -456,13 +578,13 @@ QTreeWidget, QListWidget, QTableWidget {{
     alternate-background-color: {p['toolset_bg']};
     border: 1px solid {p['border']};
     color: {p['text']};
-    font-size: 10.5px;
+    font-size: 10px;
     outline: 0;
     gridline-color: {p['bg_alt']};
 }}
 QTreeWidget::item, QListWidget::item {{
-    padding: 2px 3px;
-    min-height: 17px;
+    padding: 1px 3px;
+    min-height: 15px;
 }}
 QTreeWidget::item:hover, QListWidget::item:hover {{
     background-color: {p['btn_bg']};
@@ -474,38 +596,104 @@ QTreeWidget::item:selected, QListWidget::item:selected, QTableWidget::item:selec
 QHeaderView::section {{
     background-color: {p['panel_hdr']};
     color: {p['text_muted']};
-    padding: 2px 5px;
+    padding: 1px 4px;
     border: none;
     border-right: 1px solid {p['border']};
     border-bottom: 1px solid {p['border']};
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
 }}
 
-/* === Compact Inputs, SpinBoxes & Combos === */
-QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {{
+/* === Compact Inputs, SpinBoxes & Unmistakable Combos with Crisp Chevron Arrow === */
+QLineEdit, QDoubleSpinBox, QSpinBox {{
     background-color: {p['input_bg']};
     color: {p['text_bright']};
     border: 1px solid {p['border']};
     border-radius: 2px;
-    padding: 1px 4px;
-    min-height: 18px;
-    max-height: 20px;
-    font-size: 10.5px;
+    padding: 0px 3px;
+    min-height: 16px;
+    max-height: 18px;
+    font-size: 10px;
+}}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 13px;
+    background-color: {p['btn_bg']};
+    border-left: 1px solid {p['border_light']};
+    border-bottom: 1px solid {p['border_dark']};
+    border-top-right-radius: 1px;
+}}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 13px;
+    background-color: {p['btn_bg']};
+    border-left: 1px solid {p['border_light']};
+    border-bottom-right-radius: 1px;
+}}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {p['btn_hover']};
+}}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{chev_up_url}");
+    width: 7px;
+    height: 7px;
+}}
+QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
+    image: url("{chev_up_hover_url}");
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{chev_url}");
+    width: 7px;
+    height: 7px;
+}}
+QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
+    image: url("{chev_hover_url}");
+}}
+QComboBox {{
+    background-color: {p['input_bg']};
+    color: {p['text_bright']};
+    border: 1px solid {p['border_light']};
+    border-radius: 2px;
+    padding: 0px 18px 0px 5px;
+    min-height: 16px;
+    max-height: 19px;
+    font-size: 10px;
+}}
+QComboBox:hover {{
+    border-color: {p['selection_light']};
 }}
 QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {{
     border-color: {p['accent']};
 }}
 QComboBox::drop-down {{
-    width: 14px;
-    border-left: 1px solid {p['border']};
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 16px;
+    background-color: {p['btn_bg']};
+    border-left: 1px solid {p['border_light']};
+    border-top-right-radius: 1px;
+    border-bottom-right-radius: 1px;
+}}
+QComboBox::drop-down:hover {{
+    background-color: {p['btn_hover']};
+}}
+QComboBox::down-arrow {{
+    image: url("{chev_url}");
+    width: 8px;
+    height: 8px;
+}}
+QComboBox::down-arrow:hover, QComboBox::down-arrow:on {{
+    image: url("{chev_hover_url}");
 }}
 QComboBox QAbstractItemView {{
     background-color: {p['bg']};
     color: {p['text']};
     selection-background-color: {p['selection']};
     border: 1px solid {p['border_light']};
-    font-size: 10.5px;
+    font-size: 10px;
 }}
 
 /* === Compact Sliders === */
@@ -522,9 +710,9 @@ QSlider::sub-page:horizontal {{
 QSlider::handle:horizontal {{
     background: {p['text']};
     border: 1px solid {p['border_dark']};
-    width: 9px;
-    height: 11px;
-    margin: -5px 0;
+    width: 8px;
+    height: 10px;
+    margin: -4px 0;
     border-radius: 2px;
 }}
 QSlider::handle:horizontal:hover {{
@@ -533,8 +721,8 @@ QSlider::handle:horizontal:hover {{
 
 /* === Checkboxes & Radios === */
 QCheckBox, QRadioButton {{
-    spacing: 5px;
-    font-size: 10.5px;
+    spacing: 4px;
+    font-size: 10px;
 }}
 
 /* === Command History & Python Console === */
@@ -543,17 +731,17 @@ QPlainTextEdit {{
     color: {p['text']};
     border: none;
     font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
-    font-size: 10.5px;
+    font-size: 10px;
 }}
 
-/* === Minimal Bottom Status Bar (21px) === */
+/* === Minimal Bottom Status Bar (19px) === */
 QStatusBar {{
     background-color: {p['bg_dark']};
     color: {p['text_muted']};
     border-top: 1px solid {p['border_dark']};
-    font-size: 10.5px;
-    min-height: 21px;
-    max-height: 21px;
+    font-size: 9.5px;
+    min-height: 19px;
+    max-height: 19px;
 }}
 QStatusBar::item {{
     border: none;
@@ -561,18 +749,18 @@ QStatusBar::item {{
 QStatusBar QLabel {{
     background: transparent;
     color: {p['text_muted']};
-    padding: 0 5px;
-    font-size: 10.5px;
+    padding: 0 4px;
+    font-size: 9.5px;
 }}
 QPushButton#BackendBadge {{
     background-color: {p['accent_dark']};
     color: {p['text_bright']};
     border: none;
     border-radius: 0px;
-    padding: 1px 8px;
-    min-height: 18px;
-    max-height: 20px;
-    font-size: 10px;
+    padding: 0px 7px;
+    min-height: 16px;
+    max-height: 18px;
+    font-size: 9.5px;
     font-weight: 700;
 }}
 QPushButton#BackendBadge:hover {{
@@ -583,10 +771,10 @@ QToolButton#StatusToggleBtn {{
     color: {p['text_muted']};
     border: 1px solid {p['border']};
     border-radius: 2px;
-    padding: 0px 6px;
-    min-height: 16px;
-    max-height: 17px;
-    font-size: 10px;
+    padding: 0px 5px;
+    min-height: 14px;
+    max-height: 15px;
+    font-size: 9.5px;
     font-weight: 600;
 }}
 QToolButton#StatusToggleBtn:checked {{

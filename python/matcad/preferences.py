@@ -6,8 +6,10 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import QSettings, Qt, qVersion
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -31,6 +33,59 @@ from . import _matcad_core
 from .theme import UI_THEMES, VIEWPORT_BG_THEMES
 
 
+def hex_to_rgb01(hex_color: str) -> list[float]:
+    c = QColor(hex_color)
+    if not c.isValid():
+        c = QColor("#8a827a")
+    return [c.redF(), c.greenF(), c.blueF()]
+
+
+def rgb01_to_hex(rgb: list[float] | tuple[float, float, float]) -> str:
+    if len(rgb) < 3:
+        return "#8a827a"
+    return QColor.fromRgbF(
+        max(0.0, min(1.0, float(rgb[0]))),
+        max(0.0, min(1.0, float(rgb[1]))),
+        max(0.0, min(1.0, float(rgb[2]))),
+    ).name()
+
+
+class ColorSwatchButton(QPushButton):
+    def __init__(self, initial_hex: str, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hex = initial_hex
+        self._title = title
+        self.setFixedHeight(20)
+        self._update_style()
+        self.clicked.connect(self._pick)
+
+    def color_hex(self) -> str:
+        return self._hex
+
+    def set_color_hex(self, value: str) -> None:
+        self._hex = value
+        self._update_style()
+
+    def _update_style(self) -> None:
+        c = QColor(self._hex)
+        if not c.isValid():
+            c = QColor("#8a827a")
+            self._hex = c.name()
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#14161a" if lum > 140 else "#f2f4f8"
+        self.setText(self._hex.upper())
+        self.setStyleSheet(
+            f"background-color: {self._hex}; color: {fg}; font-weight: 700; "
+            f"border: 1px solid #555a66; border-radius: 2px; padding: 1px 8px;"
+        )
+
+    def _pick(self) -> None:
+        chosen = QColorDialog.getColor(QColor(self._hex), self, self._title)
+        if chosen.isValid():
+            self._hex = chosen.name()
+            self._update_style()
+
+
 @dataclass
 class AppSettings:
     """Persistent application settings managed by Modo Preferences Dialog."""
@@ -40,7 +95,17 @@ class AppSettings:
     depth_prepass: bool = True
     frustum_culling: bool = True
     hdr_tonemap: bool = True
+    edge_antialiasing: bool = True
     exposure: float = 1.0
+
+    # Viewport Display & Component Colors (Global defaults, overridable per viewport)
+    vertex_point_size: float = 6.0
+    edge_thickness: float = 1.6
+    override_shading_color: bool = False
+    shading_color: str = "#8a827a"
+    wire_color: str = "#1a1f29"
+    vertex_color: str = "#5c6878"
+    selection_color: str = "#5cb8ff"
 
     # Grid & Workplane
     show_grid: bool = True
@@ -91,12 +156,27 @@ class AppSettings:
         if vp_bg not in VIEWPORT_BG_THEMES:
             vp_bg = defaults.viewport_bg_theme
 
+        sel_col = _str("display/selection_color", defaults.selection_color)
+        if sel_col.lower() in ("#ff8c1a", "#f0821e", "#d97218"):
+            sel_col = defaults.selection_color
+        vert_col = _str("display/vertex_color", defaults.vertex_color)
+        if vert_col.lower() in ("#5ab8ff", "#bcc6d4"):
+            vert_col = defaults.vertex_color
+
         return cls(
             gpu_backend=_str("gpu/backend", defaults.gpu_backend),
             depth_prepass=_bool("gpu/depth_prepass", defaults.depth_prepass),
             frustum_culling=_bool("gpu/frustum_culling", defaults.frustum_culling),
             hdr_tonemap=_bool("gpu/hdr_tonemap", defaults.hdr_tonemap),
+            edge_antialiasing=_bool("gpu/edge_antialiasing", defaults.edge_antialiasing),
             exposure=_float("gpu/exposure", defaults.exposure),
+            vertex_point_size=_float("display/vertex_point_size", defaults.vertex_point_size),
+            edge_thickness=_float("display/edge_thickness", defaults.edge_thickness),
+            override_shading_color=_bool("display/override_shading_color", defaults.override_shading_color),
+            shading_color=_str("display/shading_color", defaults.shading_color),
+            wire_color=_str("display/wire_color", defaults.wire_color),
+            vertex_color=vert_col,
+            selection_color=sel_col,
             show_grid=_bool("grid/show", defaults.show_grid),
             grid_infinite=_bool("grid/infinite", defaults.grid_infinite),
             grid_extent=_float("grid/extent", defaults.grid_extent),
@@ -120,7 +200,15 @@ class AppSettings:
         qs.setValue("gpu/depth_prepass", self.depth_prepass)
         qs.setValue("gpu/frustum_culling", self.frustum_culling)
         qs.setValue("gpu/hdr_tonemap", self.hdr_tonemap)
+        qs.setValue("gpu/edge_antialiasing", self.edge_antialiasing)
         qs.setValue("gpu/exposure", self.exposure)
+        qs.setValue("display/vertex_point_size", self.vertex_point_size)
+        qs.setValue("display/edge_thickness", self.edge_thickness)
+        qs.setValue("display/override_shading_color", self.override_shading_color)
+        qs.setValue("display/shading_color", self.shading_color)
+        qs.setValue("display/wire_color", self.wire_color)
+        qs.setValue("display/vertex_color", self.vertex_color)
+        qs.setValue("display/selection_color", self.selection_color)
         qs.setValue("grid/show", self.show_grid)
         qs.setValue("grid/infinite", self.grid_infinite)
         qs.setValue("grid/extent", self.grid_extent)
@@ -149,6 +237,7 @@ class PreferencesDialog(QDialog):
     PAGE_GRID = 1
     PAGE_THEMES = 2
     PAGE_PERF = 3
+    PAGE_VIEWPORT = 4
 
     def __init__(
         self,
@@ -160,7 +249,7 @@ class PreferencesDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Preferences — MatCAD")
-        self.resize(740, 500)
+        self.resize(740, 520)
         self.setMinimumSize(640, 440)
 
         self._initial_settings = settings.copy()
@@ -184,11 +273,13 @@ class PreferencesDialog(QDialog):
         grp_display = QTreeWidgetItem(["Display"])
         item_gpu = QTreeWidgetItem(["Graphics / GPU"])
         item_gpu.setData(0, Qt.ItemDataRole.UserRole, self.PAGE_GPU)
+        item_vp = QTreeWidgetItem(["Viewport Display"])
+        item_vp.setData(0, Qt.ItemDataRole.UserRole, self.PAGE_VIEWPORT)
         item_grid = QTreeWidgetItem(["Grid & Workplane"])
         item_grid.setData(0, Qt.ItemDataRole.UserRole, self.PAGE_GRID)
         item_themes = QTreeWidgetItem(["UI & Viewport Themes"])
         item_themes.setData(0, Qt.ItemDataRole.UserRole, self.PAGE_THEMES)
-        grp_display.addChildren([item_gpu, item_grid, item_themes])
+        grp_display.addChildren([item_gpu, item_vp, item_grid, item_themes])
 
         grp_sys = QTreeWidgetItem(["System"])
         item_perf = QTreeWidgetItem(["Performance & Input"])
@@ -205,6 +296,7 @@ class PreferencesDialog(QDialog):
             self.PAGE_GRID: item_grid,
             self.PAGE_THEMES: item_themes,
             self.PAGE_PERF: item_perf,
+            self.PAGE_VIEWPORT: item_vp,
         }
         self._tree.currentItemChanged.connect(self._on_tree_changed)
 
@@ -224,6 +316,7 @@ class PreferencesDialog(QDialog):
         self._stack.addWidget(self._build_grid_page())
         self._stack.addWidget(self._build_themes_page())
         self._stack.addWidget(self._build_perf_page())
+        self._stack.addWidget(self._build_viewport_display_page())
         right_v.addWidget(self._stack, 1)
 
         splitter.addWidget(self._tree)
@@ -273,6 +366,7 @@ class PreferencesDialog(QDialog):
             self.PAGE_GRID: "Display  >  Grid & Workplane",
             self.PAGE_THEMES: "Display  >  UI & Viewport Themes",
             self.PAGE_PERF: "System  >  Performance & Input",
+            self.PAGE_VIEWPORT: "Display  >  Viewport Display",
         }
         self._banner.setText(titles.get(int(idx), "Preferences"))
 
@@ -317,6 +411,7 @@ class PreferencesDialog(QDialog):
         self._chk_prepass = QCheckBox("Enable Early Depth Z-Prepass (reduces overdraw on dense meshes)")
         self._chk_cull = QCheckBox("Enable World-Space Frustum Culling")
         self._chk_tonemap = QCheckBox("Enable HDR ACES Filmic Tonemapping")
+        self._chk_aa = QCheckBox("Enable Edge Anti-Aliasing (FXAA)")
         self._spin_exposure = QDoubleSpinBox()
         self._spin_exposure.setRange(0.25, 3.0)
         self._spin_exposure.setSingleStep(0.05)
@@ -325,6 +420,7 @@ class PreferencesDialog(QDialog):
         f_pipe.addRow("", self._chk_prepass)
         f_pipe.addRow("", self._chk_cull)
         f_pipe.addRow("", self._chk_tonemap)
+        f_pipe.addRow("", self._chk_aa)
         f_pipe.addRow("HDR Exposure:", self._spin_exposure)
         lay.addWidget(g_pipe)
 
@@ -403,7 +499,7 @@ class PreferencesDialog(QDialog):
         op_row.addWidget(self._lbl_opacity)
         f_std.addRow("Grid Opacity:", op_row)
 
-        self._chk_axes = QCheckBox("Show World X (Red) and Z (Blue) Axis Lines")
+        self._chk_axes = QCheckBox("Show World X (Red) and Z (Green) Axis Lines")
         f_std.addRow("", self._chk_axes)
 
         lay.addWidget(g_std)
@@ -524,6 +620,78 @@ class PreferencesDialog(QDialog):
         return w
 
     # ------------------------------------------------------------------
+    # Page 4: Viewport Display & Component Colors (Global Defaults)
+    # ------------------------------------------------------------------
+    def _build_viewport_display_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        g_comp = QGroupBox("Component Display && Edge Quality")
+        f_comp = QFormLayout(g_comp)
+        f_comp.setSpacing(6)
+
+        self._spin_vert_size = QDoubleSpinBox()
+        self._spin_vert_size.setRange(2.0, 18.0)
+        self._spin_vert_size.setSingleStep(0.5)
+        self._spin_vert_size.setSuffix(" px")
+        f_comp.addRow("Vertex Point Size (Vertex Mode):", self._spin_vert_size)
+
+        self._spin_edge_thick = QDoubleSpinBox()
+        self._spin_edge_thick.setRange(0.5, 6.0)
+        self._spin_edge_thick.setSingleStep(0.2)
+        self._spin_edge_thick.setSuffix(" px")
+        f_comp.addRow("Edge Thickness (Edge Mode):", self._spin_edge_thick)
+
+        self._chk_aa_vp = QCheckBox("Enable Edge Anti-Aliasing (FXAA)")
+        self._chk_aa.toggled.connect(self._sync_aa_from_gpu)
+        self._chk_aa_vp.toggled.connect(self._sync_aa_from_vp)
+        f_comp.addRow("", self._chk_aa_vp)
+        lay.addWidget(g_comp)
+
+        g_col = QGroupBox("Viewport Shading && Highlight Colors")
+        f_col = QFormLayout(g_col)
+        f_col.setSpacing(6)
+
+        self._chk_shade_ovr = QCheckBox("Override PBR / Shaded Albedo with Custom Shading Color")
+        f_col.addRow("", self._chk_shade_ovr)
+
+        self._col_shade = ColorSwatchButton("#8a827a", "Default Shading Color")
+        f_col.addRow("Shading Color:", self._col_shade)
+
+        self._col_wire = ColorSwatchButton("#1a1f29", "Default Edge / Wire Color")
+        f_col.addRow("Edge / Wire Color:", self._col_wire)
+
+        self._col_vert = ColorSwatchButton("#5c6878", "Default Vertex Color")
+        f_col.addRow("Vertex Color:", self._col_vert)
+
+        self._col_sel = ColorSwatchButton("#5cb8ff", "Selection Highlight Color")
+        f_col.addRow("Selection Highlight Color:", self._col_sel)
+        lay.addWidget(g_col)
+
+        hint = QLabel(
+            "These settings act as global defaults across all viewports. You can override any group "
+            "per viewport using the gear icon at the top-right corner of each viewport header bar."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("HintLabel")
+        lay.addWidget(hint)
+
+        lay.addStretch()
+        return w
+
+    def _sync_aa_from_gpu(self, checked: bool) -> None:
+        self._chk_aa_vp.blockSignals(True)
+        self._chk_aa_vp.setChecked(checked)
+        self._chk_aa_vp.blockSignals(False)
+
+    def _sync_aa_from_vp(self, checked: bool) -> None:
+        self._chk_aa.blockSignals(True)
+        self._chk_aa.setChecked(checked)
+        self._chk_aa.blockSignals(False)
+
+    # ------------------------------------------------------------------
     # Load / Collect / Apply
     # ------------------------------------------------------------------
     def _load_into_widgets(self, s: AppSettings) -> None:
@@ -532,7 +700,21 @@ class PreferencesDialog(QDialog):
         self._chk_prepass.setChecked(s.depth_prepass)
         self._chk_cull.setChecked(s.frustum_culling)
         self._chk_tonemap.setChecked(s.hdr_tonemap)
+        self._chk_aa.blockSignals(True)
+        self._chk_aa.setChecked(s.edge_antialiasing)
+        self._chk_aa.blockSignals(False)
+        self._chk_aa_vp.blockSignals(True)
+        self._chk_aa_vp.setChecked(s.edge_antialiasing)
+        self._chk_aa_vp.blockSignals(False)
         self._spin_exposure.setValue(s.exposure)
+
+        self._spin_vert_size.setValue(s.vertex_point_size)
+        self._spin_edge_thick.setValue(s.edge_thickness)
+        self._chk_shade_ovr.setChecked(s.override_shading_color)
+        self._col_shade.set_color_hex(s.shading_color)
+        self._col_wire.set_color_hex(s.wire_color)
+        self._col_vert.set_color_hex(s.vertex_color)
+        self._col_sel.set_color_hex(s.selection_color)
 
         self._chk_grid_show.setChecked(s.show_grid)
         self._rad_infinite.setChecked(s.grid_infinite)
@@ -564,7 +746,15 @@ class PreferencesDialog(QDialog):
             depth_prepass=self._chk_prepass.isChecked(),
             frustum_culling=self._chk_cull.isChecked(),
             hdr_tonemap=self._chk_tonemap.isChecked(),
+            edge_antialiasing=self._chk_aa.isChecked(),
             exposure=float(self._spin_exposure.value()),
+            vertex_point_size=float(self._spin_vert_size.value()),
+            edge_thickness=float(self._spin_edge_thick.value()),
+            override_shading_color=self._chk_shade_ovr.isChecked(),
+            shading_color=self._col_shade.color_hex(),
+            wire_color=self._col_wire.color_hex(),
+            vertex_color=self._col_vert.color_hex(),
+            selection_color=self._col_sel.color_hex(),
             show_grid=self._chk_grid_show.isChecked(),
             grid_infinite=self._rad_infinite.isChecked(),
             grid_extent=float(self._spin_extent.value()),

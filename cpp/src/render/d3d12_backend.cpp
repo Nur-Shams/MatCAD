@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -100,6 +101,7 @@ struct DxMesh {
     DxBuffer wire_buf;
     uint32_t index_count = 0;
     uint32_t wire_vertex_count = 0;
+    uint32_t sharp_wire_vertex_count = 0;
     uint64_t synced_generation = 0;
 };
 
@@ -735,6 +737,7 @@ struct D3D12Backend::Impl {
             queue_buffer_copy(dm.wire_buf.resource.Get(), 0, dm.cpu_cache.wireframe_positions.data(), bytes,
                               D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, false);
             dm.wire_vertex_count = static_cast<uint32_t>(dm.cpu_cache.wireframe_positions.size());
+            dm.sharp_wire_vertex_count = dm.cpu_cache.sharp_wire_vertex_count;
         }
         gpu_meshes[mesh_id] = std::move(dm);
         ++pending_full_uploads;
@@ -816,6 +819,7 @@ struct D3D12Backend::Impl {
             UINT64 bytes = tris.size() * sizeof(OverlayVertex);
             if (overlay_tri_buf.size < bytes) {
                 wait_gpu();
+                overlay_tri_buf.release();
                 overlay_tri_buf = create_upload_buffer(bytes * 2);
             }
             std::memcpy(overlay_tri_buf.mapped, tris.data(), static_cast<size_t>(bytes));
@@ -825,6 +829,7 @@ struct D3D12Backend::Impl {
             UINT64 bytes = lines.size() * sizeof(OverlayVertex);
             if (overlay_line_buf.size < bytes) {
                 wait_gpu();
+                overlay_line_buf.release();
                 overlay_line_buf = create_upload_buffer(bytes * 2);
             }
             std::memcpy(overlay_line_buf.mapped, lines.data(), static_cast<size_t>(bytes));
@@ -875,6 +880,25 @@ struct D3D12Backend::Impl {
             cfg.grid.opacity,
             cfg.grid.show_axes ? 1.0f : 0.0f,
         };
+        frame.shading_color_override = {
+            cfg.display.shading_color[0],
+            cfg.display.shading_color[1],
+            cfg.display.shading_color[2],
+            cfg.display.override_shading_color ? 1.0f : 0.0f,
+        };
+        frame.wire_sel_color = {
+            cfg.display.wire_color[0],
+            cfg.display.wire_color[1],
+            cfg.display.wire_color[2],
+            1.0f,
+        };
+        auto to_lin = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
+        frame.selection_color = {
+            to_lin(cfg.display.selection_color[0]),
+            to_lin(cfg.display.selection_color[1]),
+            to_lin(cfg.display.selection_color[2]),
+            cfg.item_mode_active ? 1.0f : 0.0f,
+        };
         std::memcpy(frame_cb.mapped, &frame, sizeof(FrameUniforms));
 
         using BatchKey = std::pair<MeshId, MaterialId>;
@@ -893,9 +917,12 @@ struct D3D12Backend::Impl {
             }
             ++stats.visible_instances;
             stats.triangles += tri_cnt;
+            bool is_sel = (selected_instance && *selected_instance == inst_id) ||
+                          (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
+                           cfg.selected_instances.end());
             GpuInstance gi{};
             gi.model = model.to_cols_array_2d();
-            gi.meta = {(selected_instance && *selected_instance == inst_id) ? 1.0f : 0.0f,
+            gi.meta = {is_sel ? 1.0f : 0.0f,
                        cfg.show_falloff_heatmap ? 1.0f : 0.0f, 0.0f, 0.0f};
             batches[{inst.mesh, inst.material}].push_back(gi);
         });
@@ -947,7 +974,8 @@ struct D3D12Backend::Impl {
 
         bool draw_solid = (scene.shading_mode != ShadingMode::Wireframe);
         bool draw_wire = (scene.shading_mode == ShadingMode::ShadedWireframe ||
-                          scene.shading_mode == ShadingMode::Wireframe);
+                          scene.shading_mode == ShadingMode::Wireframe ||
+                          scene.shading_mode == ShadingMode::Solid);
 
         if (draw_solid && cfg.depth_prepass && !draw_batches.empty()) {
             cmd_list->SetPipelineState(depth_prepass_pso.Get());
@@ -997,13 +1025,16 @@ struct D3D12Backend::Impl {
             cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
             for (const auto& b : draw_batches) {
                 const auto& dm = gpu_meshes.at(b.mesh_id);
-                if (dm.wire_vertex_count == 0) continue;
+                uint32_t wc = (scene.shading_mode == ShadingMode::Solid)
+                                  ? dm.sharp_wire_vertex_count
+                                  : dm.wire_vertex_count;
+                if (wc == 0) continue;
                 D3D12_VERTEX_BUFFER_VIEW vbvs[2]{
                     {dm.wire_buf.resource->GetGPUVirtualAddress(), static_cast<UINT>(dm.wire_buf.size), sizeof(float) * 3},
                     {instance_buf.resource->GetGPUVirtualAddress(), static_cast<UINT>(instance_buf.size), sizeof(GpuInstance)},
                 };
                 cmd_list->IASetVertexBuffers(0, 2, vbvs);
-                cmd_list->DrawInstanced(dm.wire_vertex_count, b.count, 0, b.first);
+                cmd_list->DrawInstanced(wc, b.count, 0, b.first);
                 if (!draw_solid) ++stats.draw_calls;
             }
         }
@@ -1040,7 +1071,12 @@ struct D3D12Backend::Impl {
         cmd_list->SetGraphicsRootSignature(tonemap_rs.Get());
         cmd_list->SetPipelineState(tonemap_pso.Get());
         cmd_list->SetGraphicsRootDescriptorTable(0, srv_heap->GetGPUDescriptorHandleForHeapStart());
-        TonemapParams tp{cfg.hdr_tonemap ? 1.0f : 0.0f, {0.0f, 0.0f, 0.0f}};
+        TonemapParams tp{
+            cfg.hdr_tonemap ? 1.0f : 0.0f,
+            cfg.display.edge_antialiasing ? 1.0f : 0.0f,
+            1.0f / static_cast<float>(std::max(width, 1u)),
+            1.0f / static_cast<float>(std::max(height, 1u)),
+        };
         cmd_list->SetGraphicsRoot32BitConstants(1, 4, &tp, 0);
         cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd_list->DrawInstanced(3, 1, 0, 0);

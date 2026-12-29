@@ -9,10 +9,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QTimer, qVersion
-from PySide6.QtGui import QAction, QColor, QCursor, QKeySequence
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, qVersion
+from PySide6.QtGui import QAction, QColor, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
+    QCheckBox,
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
@@ -27,12 +29,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenuBar,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -49,11 +53,33 @@ from PySide6.QtWidgets import (
 
 from . import __version__, _matcad_core
 from .command_palette import CommandPaletteDialog, PaletteCommand
+from .icons import get_icon
+from .layout_panels import AnimateTimelineBar, PaintViewportBar, RenderViewportBar
 from .modo_tools import MODO_LAYOUT_TABS, MODO_TOOL_TABS, ModoToolSpec, all_modo_tools
 from .pie_menu import ModoPieMenu
-from .preferences import AppSettings, PreferencesDialog
+from .preferences import AppSettings, PreferencesDialog, hex_to_rgb01
 from .theme import VIEWPORT_BG_THEMES, get_ui_stylesheet
+from .uv_editor import UvViewportPane
 from .viewport import ViewportPane, ViewportWidget
+from .viewport_settings import ViewportSettingsDialog
+
+
+INTERACTIVE_TOOL_IDS: frozenset[str] = frozenset({
+    "edit.bevel", "poly.bevel", "edge.bevel", "vert.bevel",
+    "edit.extrude", "poly.extrude", "poly.inset",
+    "edit.extend", "edit.thicken", "vert.extrude",
+    "edit.loop_slice", "edge.add_loop", "edit.slice", "edit.axis_slice",
+    "edge.slide", "poly.bridge", "edge.bridge", "poly.spikey",
+    "poly.tris_to_quads", "vert.loop_circle",
+    "vert.merge", "edit.cleanup", "vert.set_pos", "edge.crease", "poly.subdivide",
+    "dup.mirror", "dup.clone", "dup.instance", "dup.array", "dup.radial", "dup.radial_sweep",
+    "def.push", "def.smooth", "def.bend", "def.twist", "def.taper", "xform.taper", "def.vortex", "def.magnet",
+    "prim.cube", "prim.sphere", "prim.torus", "prim.cylinder", "prim.plane", "prim.cone", "prim.capsule",
+})
+
+INT_TOOL_PARAM_KEYS: frozenset[str] = frozenset({
+    "segments", "count", "steps", "iterations", "levels", "nx", "ny", "nz", "subdivs", "axis", "clear_side",
+})
 
 
 # Blended Maya + Modo shader presets (applied live to active item PBR material)
@@ -79,6 +105,8 @@ TOOL_PIPE_PRESETS: dict[str, tuple[str, str, str, str]] = {
 class MatCadMainWindow(QMainWindow):
     """Authentic Foundry Modo UI clone with full Phase 2 direct-modeling tools & 3D gizmos in Qt 6.10.3."""
 
+    _RESIZE_MARGIN = 5
+
     def __init__(
         self,
         backend: str | None = None,
@@ -94,11 +122,24 @@ class MatCadMainWindow(QMainWindow):
         self._settings = AppSettings.load()
         chosen_backend = backend or self._settings.gpu_backend or "auto"
 
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        self.setMouseTracking(True)
         self.setWindowTitle(
             f"MatCAD v{__version__} — Modo / Maya Direct-Modeling Studio (Qt 6.10.3 | Vulkan & DirectX 12)"
         )
         self.resize(1480, 890)
         self.setStyleSheet(get_ui_stylesheet(self._settings.ui_theme))
+
+        self._title_dragging = False
+        self._title_drag_offset = None
+        self._resizing_edges = Qt.Edge(0)
+        self._resize_start_geo = None
+        self._resize_start_pos = None
 
         self._emit_progress(0.46, f"Initializing C++20 GPU Engine ({chosen_backend.upper()}) & VRAM...")
         self._session = _matcad_core.EngineSession(1280, 720, chosen_backend, shader_dir)
@@ -106,10 +147,11 @@ class MatCadMainWindow(QMainWindow):
             self._session.load_preset(preset)
 
         self._syncing_ui = False
+        self._syncing_tool_props = False
         self._startup_files = list(startup_files or [])
         self._current_color = (0.62, 0.65, 0.70)
         self._active_tool: ModoToolSpec | None = None
-        self._tool_param_editors: dict[str, QLineEdit] = {}
+        self._tool_param_editors: dict[str, QWidget] = {}
         self._tool_buttons: dict[str, QPushButton] = {}
         self._rail_buttons: list[QToolButton] = []
         self._tool_specs_by_id: dict[str, ModoToolSpec] = {s.id: s for s in all_modo_tools()}
@@ -128,13 +170,14 @@ class MatCadMainWindow(QMainWindow):
         self._active_pane_id: int = 0
         self._viewport_panes: list[ViewportPane] = []
 
-        self._show_cmd_history: bool = True
-        self._show_python_script: bool = True
+        self._show_cmd_history: bool = False
+        self._show_python_script: bool = False
 
         self._emit_progress(0.68, "Building Modo Tool Dock, 3D Gizmos, Multi-Viewport & Inspector...")
         self._build_menus()
         self._build_modo_workspace()
         self._build_status_bar()
+        self._sync_console_drawer()
         self._register_shortcuts_and_palette()
 
         self._apply_settings(self._settings, allow_backend_switch=False)
@@ -208,7 +251,100 @@ class MatCadMainWindow(QMainWindow):
     # Top Menu Bar (Standard Modo/Maya Shortcuts — Zero Conflicts)
     # ------------------------------------------------------------------
     def _build_menus(self) -> None:
-        mb = self.menuBar()
+        self._top_bar = QFrame(self)
+        self._top_bar.setObjectName("TopTitleMenuBar")
+        self._top_bar.setFixedHeight(26)
+        tb_lay = QHBoxLayout(self._top_bar)
+        tb_lay.setContentsMargins(4, 0, 0, 0)
+        tb_lay.setSpacing(0)
+
+        # Left: branded logo/title + compact QMenuBar
+        self._title_corner = QWidget(self._top_bar)
+        tc_lay = QHBoxLayout(self._title_corner)
+        tc_lay.setContentsMargins(4, 0, 6, 0)
+        tc_lay.setSpacing(5)
+        logo_lbl = QLabel(self._title_corner)
+        logo_lbl.setPixmap(get_icon("app_logo", size=14).pixmap(14, 14))
+        tc_lay.addWidget(logo_lbl)
+        title_lbl = QLabel("MatCAD", self._title_corner)
+        title_lbl.setStyleSheet("font-weight: 700; color: #f0f2f6; font-size: 10.5px;")
+        tc_lay.addWidget(title_lbl)
+        tb_lay.addWidget(self._title_corner)
+
+        mb = QMenuBar(self._top_bar)
+        mb.setNativeMenuBar(False)
+        mb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self._menu_bar = mb
+        tb_lay.addWidget(mb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        tb_lay.addSpacing(10)
+        tb_lay.addStretch(1)
+
+        # Center: Workspace layout tabs (Model | Topology | UV | Paint | Shading | Setup | Animate | Render | Layout)
+        self._layout_bar = QFrame(self._top_bar)
+        self._layout_bar.setObjectName("ModoLayoutBar")
+        lb_lay = QHBoxLayout(self._layout_bar)
+        lb_lay.setContentsMargins(2, 0, 2, 0)
+        lb_lay.setSpacing(1)
+
+        self._layout_group = QButtonGroup(self)
+        self._layout_group.setExclusive(True)
+        self._layout_btns: dict[str, QToolButton] = {}
+        for idx, (lid, label, target_tool_tab) in enumerate(MODO_LAYOUT_TABS):
+            b = QToolButton(self._layout_bar)
+            b.setObjectName("LayoutTabBtn")
+            b.setText(label)
+            b.setCheckable(True)
+            b.setChecked(idx == 0)
+            b.clicked.connect(
+                lambda _=False, layout_id=lid, tab=target_tool_tab: self._switch_modo_layout(layout_id, tab)
+            )
+            self._layout_group.addButton(b)
+            self._layout_btns[lid] = b
+            lb_lay.addWidget(b)
+        tb_lay.addWidget(self._layout_bar)
+
+        tb_lay.addStretch(6)
+
+        # Right: frameless window control buttons (Min / Max-Restore / Close)
+        self._win_ctrl = QWidget(self._top_bar)
+        wc_lay = QHBoxLayout(self._win_ctrl)
+        wc_lay.setContentsMargins(4, 0, 0, 0)
+        wc_lay.setSpacing(0)
+
+        self._btn_win_min = QToolButton(self._win_ctrl)
+        self._btn_win_min.setObjectName("WinCtrlBtn")
+        self._btn_win_min.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_win_min.setIcon(get_icon("win_min", size=12))
+        self._btn_win_min.setIconSize(QSize(12, 12))
+        self._btn_win_min.setToolTip("Minimize")
+        self._btn_win_min.clicked.connect(self.showMinimized)
+        wc_lay.addWidget(self._btn_win_min)
+
+        self._btn_win_max = QToolButton(self._win_ctrl)
+        self._btn_win_max.setObjectName("WinCtrlBtn")
+        self._btn_win_max.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_win_max.setIcon(get_icon("win_max", size=12))
+        self._btn_win_max.setIconSize(QSize(12, 12))
+        self._btn_win_max.setToolTip("Maximize / Restore")
+        self._btn_win_max.clicked.connect(self._toggle_window_maximized)
+        wc_lay.addWidget(self._btn_win_max)
+
+        self._btn_win_close = QToolButton(self._win_ctrl)
+        self._btn_win_close.setObjectName("WinCloseBtn")
+        self._btn_win_close.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_win_close.setIcon(get_icon("win_close", size=12))
+        self._btn_win_close.setIconSize(QSize(12, 12))
+        self._btn_win_close.setToolTip("Close")
+        self._btn_win_close.clicked.connect(self.close)
+        wc_lay.addWidget(self._btn_win_close)
+
+        tb_lay.addWidget(self._win_ctrl)
+
+        self.setMenuWidget(self._top_bar)
+        self._top_bar.installEventFilter(self)
+        mb.installEventFilter(self)
+        self._title_corner.installEventFilter(self)
 
         m_file = mb.addMenu("&File")
         self._add_action(m_file, "Import Mesh (OBJ / STL / glTF)...", "Ctrl+I", self._open_import_dialog)
@@ -259,6 +395,8 @@ class MatCadMainWindow(QMainWindow):
         self._add_action(m_geom, "Remove / Dissolve", "Backspace", lambda: self._trigger_tool_by_id("edge.remove"))
         self._add_action(m_geom, "Flip Normals", "Shift+F", lambda: self._trigger_tool_by_id("poly.flip"))
         self._add_action(m_geom, "Triple (Triangulate)", "Shift+T", lambda: self._trigger_tool_by_id("poly.triple"))
+        self._add_action(m_geom, "Tris to Quads", "Alt+J", lambda: self._trigger_tool_by_id("poly.tris_to_quads"))
+        self._add_action(m_geom, "Loop Circle", "", lambda: self._trigger_tool_by_id("vert.loop_circle"))
         self._add_action(m_geom, "Make Poly", "P", lambda: self._trigger_tool_by_id("poly.make"))
         m_geom.addSeparator()
         self._add_action(m_geom, "Catmull-Clark Subdivide", "D", lambda: self._trigger_tool_by_id("poly.subdivide"))
@@ -288,10 +426,11 @@ class MatCadMainWindow(QMainWindow):
         self._add_action(m_sel, "Select Boundary", "", lambda: self._run_selection_op("boundary"))
         m_sel.addSeparator()
         self._add_action(m_sel, "Save Selection Set...", "", self._save_selection_set_dialog)
-        self._add_action(m_sel, "Drop Selection", "Escape", self._clear_selection)
+        self._add_action(m_sel, "Drop Selection / Cancel Tool", "Escape", self._on_escape_pressed)
 
         m_shader = mb.addMenu("&Shading")
         for mode, label in [
+            ("solid", "Solid (Blender)"),
             ("pbr", "Advanced (PBR)"),
             ("clay", "Default (Modo Clay)"),
             ("shaded_wire", "Maya Shaded + Wire"),
@@ -313,16 +452,6 @@ class MatCadMainWindow(QMainWindow):
         self._add_action(m_render, "Toggle Workplane Grid", "G", self._toggle_grid)
         self._add_action(m_render, "Toggle Falloff Heatmap", "H", self._toggle_heatmap)
 
-        m_presets = mb.addMenu("&Presets")
-        for pid, label in [
-            ("studio", "Studio Trio Showcase"),
-            ("cube", "Starter Unit Cube"),
-            ("100x", "100x Instanced Grid"),
-            ("1m", "1M Triangle Stress"),
-            ("10m", "10M Triangle Stress"),
-        ]:
-            self._add_action(m_presets, label, "", lambda p=pid: self._load_preset(p))
-
         m_view = mb.addMenu("&View")
         self._add_action(m_view, "Single Viewport", "Ctrl+1", lambda: self._set_viewport_layout("single"))
         self._add_action(m_view, "Dual Viewport", "Ctrl+2", lambda: self._set_viewport_layout("dual"))
@@ -335,19 +464,31 @@ class MatCadMainWindow(QMainWindow):
 
         self._act_show_cmd = QAction("Show Command History", self)
         self._act_show_cmd.setCheckable(True)
-        self._act_show_cmd.setChecked(True)
+        self._act_show_cmd.setChecked(False)
         self._act_show_cmd.setShortcut(QKeySequence("Ctrl+`"))
         self._act_show_cmd.toggled.connect(self._set_cmd_history_visible)
+        self.addAction(self._act_show_cmd)
         m_view.addAction(self._act_show_cmd)
 
         self._act_show_py = QAction("Show Python Script Console", self)
         self._act_show_py.setCheckable(True)
-        self._act_show_py.setChecked(True)
+        self._act_show_py.setChecked(False)
         self._act_show_py.setShortcut(QKeySequence("Ctrl+Shift+Y"))
         self._act_show_py.toggled.connect(self._set_python_script_visible)
+        self.addAction(self._act_show_py)
         m_view.addAction(self._act_show_py)
 
         m_help = mb.addMenu("&Help")
+        m_presets = m_help.addMenu("Scene Presets")
+        for pid, label in [
+            ("studio", "Studio Trio Showcase"),
+            ("cube", "Starter Unit Cube"),
+            ("100x", "100x Instanced Grid"),
+            ("1m", "1M Triangle Stress"),
+            ("10m", "10M Triangle Stress"),
+        ]:
+            self._add_action(m_presets, label, "", lambda p=pid: self._load_preset(p))
+        m_help.addSeparator()
         self._add_action(
             m_help,
             "Preferences...",
@@ -357,35 +498,148 @@ class MatCadMainWindow(QMainWindow):
         m_help.addSeparator()
         self._add_action(m_help, "About MatCAD", "", self._show_about)
 
+    def _toggle_window_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_btn_win_max"):
+            self._btn_win_max.setIcon(get_icon("win_restore" if self.isMaximized() else "win_max", size=12))
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj in (getattr(self, "_top_bar", None), getattr(self, "_menu_bar", None), getattr(self, "_title_corner", None)):
+            if event.type() == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
+                if obj is not self._menu_bar or self._menu_bar.actionAt(event.position().toPoint()) is None:
+                    self._toggle_window_maximized()
+                    return True
+            elif event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                on_action = (obj is self._menu_bar) and (
+                    self._menu_bar.actionAt(event.position().toPoint()) is not None
+                )
+                if not on_action:
+                    wh = self.windowHandle()
+                    if wh is not None and wh.startSystemMove():
+                        return True
+                    self._title_dragging = True
+                    self._title_drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                    return True
+            elif event.type() == QEvent.Type.MouseMove and self._title_dragging:
+                if self._title_drag_offset is not None and not self.isMaximized():
+                    self.move(event.globalPosition().toPoint() - self._title_drag_offset)
+                return True
+            elif event.type() == QEvent.Type.MouseButtonRelease and self._title_dragging:
+                self._title_dragging = False
+                self._title_drag_offset = None
+                return True
+        return super().eventFilter(obj, event)
+
+    def _hit_resize_edges(self, pos) -> Qt.Edge:
+        if self.isMaximized():
+            return Qt.Edge(0)
+        m = self._RESIZE_MARGIN
+        edges = Qt.Edge(0)
+        if pos.x() <= m:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - m:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= m:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - m:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._hit_resize_edges(event.position().toPoint())
+            if edges:
+                wh = self.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    event.accept()
+                    return
+                self._resizing_edges = edges
+                self._resize_start_geo = self.geometry()
+                self._resize_start_pos = event.globalPosition().toPoint()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._resizing_edges and self._resize_start_geo is not None and self._resize_start_pos is not None:
+            d = event.globalPosition().toPoint() - self._resize_start_pos
+            g = self._resize_start_geo
+            left, top, right, bottom = g.left(), g.top(), g.right(), g.bottom()
+            if self._resizing_edges & Qt.Edge.LeftEdge:
+                left = min(right - 800, left + d.x())
+            if self._resizing_edges & Qt.Edge.RightEdge:
+                right = max(left + 800, right + d.x())
+            if self._resizing_edges & Qt.Edge.TopEdge:
+                top = min(bottom - 520, top + d.y())
+            if self._resizing_edges & Qt.Edge.BottomEdge:
+                bottom = max(top + 520, bottom + d.y())
+            self.setGeometry(left, top, right - left + 1, bottom - top + 1)
+            event.accept()
+            return
+        edges = self._hit_resize_edges(event.position().toPoint())
+        if edges in (Qt.Edge.LeftEdge | Qt.Edge.TopEdge, Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif edges in (Qt.Edge.RightEdge | Qt.Edge.TopEdge, Qt.Edge.LeftEdge | Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._resizing_edges:
+            self._resizing_edges = Qt.Edge(0)
+            self._resize_start_geo = None
+            self._resize_start_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def _add_action(self, menu, text: str, shortcut: str, slot) -> QAction:
         act = QAction(text, self)
         if shortcut:
             act.setShortcut(QKeySequence(shortcut))
+            self.addAction(act)
         act.triggered.connect(slot)
         menu.addAction(act)
         return act
 
     # ------------------------------------------------------------------
-    # Top Modo Modes Bar (Modes + Q/W/E/R/Y Gizmos + Action Center + Falloff + Snap + Sym + Views)
+    # Top Modo Modes Bar (Icon Modes + Icon Gizmos + Action Center + Falloff + Snap + Sym)
     # ------------------------------------------------------------------
     def _build_modo_modes_bar(self) -> QToolBar:
         bar = QToolBar("Modo Modes Bar", self)
         bar.setObjectName("ModoModesBar")
         bar.setMovable(False)
+        bar.setFixedHeight(26)
+        bar.setIconSize(QSize(14, 14))
 
-        # Component / Item Modes (1, 2, 3, 5)
+        # Component / Item Modes (1, 2, 3, 5) — Crisp 2x Vector Icons sized for 26px bar
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_btns: dict[str, QToolButton] = {}
-        for key, label, tip in [
-            ("vertex", "Vert", "Vertex Mode (1) | Alt+1 Convert"),
-            ("edge", "Edge", "Edge Mode (2) | Alt+2 Convert"),
-            ("polygon", "Poly", "Polygon Mode (3) | Alt+3 Convert"),
-            ("item", "Item", "Item Mode (5)"),
+        for key, icon_name, tip in [
+            ("vertex", "mode_vertex", "Vertex Mode (1) | Alt+1 Convert"),
+            ("edge", "mode_edge", "Edge Mode (2) | Alt+2 Convert"),
+            ("polygon", "mode_polygon", "Polygon Mode (3) | Alt+3 Convert"),
+            ("item", "mode_item", "Item Mode (5)"),
         ]:
             btn = QToolButton(bar)
-            btn.setObjectName("ModeBtn")
-            btn.setText(label)
+            btn.setObjectName("IconModeBtn")
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            btn.setIcon(get_icon(icon_name, size=14, active_color="#d8eeff"))
+            btn.setIconSize(QSize(14, 14))
+            btn.setFixedSize(22, 19)
             btn.setToolTip(tip)
             btn.setCheckable(True)
             btn.setChecked(key == "item")
@@ -396,21 +650,24 @@ class MatCadMainWindow(QMainWindow):
 
         bar.addSeparator()
 
-        # Transform Gizmo Strip (Q / W / E / R / Y / T)
+        # Transform Gizmo Strip (Q / W / E / R / Y / T) — Crisp 2x Vector Icons
         self._gizmo_group = QButtonGroup(self)
         self._gizmo_group.setExclusive(True)
         self._gizmo_btns: dict[str, QToolButton] = {}
-        for gkey, glbl, gtip in [
-            ("none", "Sel (Q)", "Select / Marquee Box Tool (Q)"),
-            ("move", "Move (W)", "3D Move Gizmo (W)"),
-            ("rotate", "Rot (E)", "3D Rotate Gizmo (E)"),
-            ("scale", "Scale (R)", "3D Scale Gizmo (R)"),
-            ("combined", "Comb (Y)", "Combined Move + Rotate + Scale Gizmo (Y)"),
-            ("element_move", "Elem (T)", "Element Move Direct Tweak (T)"),
+        for gkey, icon_name, gtip in [
+            ("none", "gizmo_select", "Select / Marquee Box Tool (Q)"),
+            ("move", "gizmo_move", "3D Move Gizmo (W)"),
+            ("rotate", "gizmo_rotate", "3D Rotate Gizmo (E)"),
+            ("scale", "gizmo_scale", "3D Scale Gizmo (R)"),
+            ("combined", "gizmo_combined", "Combined Move + Rotate + Scale Gizmo (Y)"),
+            ("element_move", "gizmo_element", "Element Move Direct Tweak (T)"),
         ]:
             gb = QToolButton(bar)
-            gb.setObjectName("VpLayoutBtn")
-            gb.setText(glbl)
+            gb.setObjectName("IconGizmoBtn")
+            gb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            gb.setIcon(get_icon(icon_name, size=14, active_color="#d8eeff"))
+            gb.setIconSize(QSize(14, 14))
+            gb.setFixedSize(22, 19)
             gb.setToolTip(gtip)
             gb.setCheckable(True)
             gb.setChecked(gkey == "move")
@@ -423,7 +680,7 @@ class MatCadMainWindow(QMainWindow):
 
         bar.addWidget(QLabel(" AC: ", bar))
         self._ac_combo = QComboBox(bar)
-        self._ac_combo.setMinimumWidth(78)
+        self._ac_combo.setMinimumWidth(82)
         self._ac_combo.setToolTip("Action Center (Gizmo Pivot & Orientation)")
         for ac in ["Automatic", "Selection", "Element", "Origin", "Local", "Pivot", "Screen"]:
             self._ac_combo.addItem(ac, ac.lower())
@@ -432,7 +689,7 @@ class MatCadMainWindow(QMainWindow):
 
         bar.addWidget(QLabel(" Falloff: ", bar))
         self._falloff_combo = QComboBox(bar)
-        self._falloff_combo.setMinimumWidth(74)
+        self._falloff_combo.setMinimumWidth(80)
         for label, key in [
             ("None", "none"),
             ("Radial", "radial"),
@@ -454,57 +711,27 @@ class MatCadMainWindow(QMainWindow):
 
         bar.addSeparator()
 
-        self._btn_snap = QToolButton(bar)
-        self._btn_snap.setText("Snap")
-        self._btn_snap.setToolTip("Toggle Grid Snapping (hold Ctrl during gizmo drag for temporary snap)")
-        self._btn_snap.setCheckable(True)
-        self._btn_snap.toggled.connect(self._on_snap_toggled)
-        bar.addWidget(self._btn_snap)
+        bar.addWidget(QLabel(" Snap: ", bar))
+        self._snap_combo = QComboBox(bar)
+        self._snap_combo.setMinimumWidth(78)
+        self._snap_combo.setToolTip("Snapping Mode (hold Ctrl during drag for temporary snap)")
+        for label, key in [
+            ("Off", "off"),
+            ("Grid (0.25m)", "grid"),
+            ("Vertex", "vertex"),
+            ("Midpoint", "midpoint"),
+        ]:
+            self._snap_combo.addItem(label, key)
+        self._snap_combo.currentIndexChanged.connect(self._on_snap_changed)
+        bar.addWidget(self._snap_combo)
 
         self._sym_combo = QComboBox(bar)
-        self._sym_combo.setMinimumWidth(52)
+        self._sym_combo.setMinimumWidth(66)
         self._sym_combo.setToolTip("Symmetry Axis")
         for sym in ["Off", "X", "Y", "Z"]:
             self._sym_combo.addItem(f"Sym:{sym}" if sym != "Off" else "Sym:Off", sym.lower())
         self._sym_combo.currentIndexChanged.connect(self._on_symmetry_changed)
         bar.addWidget(self._sym_combo)
-
-        bar.addSeparator()
-
-        # Single / Dual / Quad Viewport Switcher
-        self._vp_layout_group = QButtonGroup(self)
-        self._vp_layout_group.setExclusive(True)
-        self._vp_layout_btns: dict[str, QToolButton] = {}
-        for lkey, ltxt, tip in [
-            ("single", "Single", "Single Viewport (Ctrl+1)"),
-            ("dual", "Dual", "Dual Split Viewports (Ctrl+2)"),
-            ("quad", "Quad", "Quad Viewports: Persp / Top / Front / Right (Ctrl+4)"),
-        ]:
-            vb = QToolButton(bar)
-            vb.setObjectName("VpLayoutBtn")
-            vb.setText(ltxt)
-            vb.setToolTip(tip)
-            vb.setCheckable(True)
-            vb.setChecked(lkey == "single")
-            vb.clicked.connect(lambda _=False, k=lkey: self._set_viewport_layout(k))
-            self._vp_layout_group.addButton(vb)
-            self._vp_layout_btns[lkey] = vb
-            bar.addWidget(vb)
-
-        bar.addSeparator()
-
-        self._preset_combo = QComboBox(bar)
-        self._preset_combo.setToolTip("Scene Preset / Stress Benchmark")
-        self._preset_combo.setMinimumWidth(92)
-        self._preset_combo.addItem("Studio Trio", "studio")
-        self._preset_combo.addItem("Starter Cube", "cube")
-        self._preset_combo.addItem("100x Inst", "100x")
-        self._preset_combo.addItem("1M Tri Stress", "1m")
-        self._preset_combo.addItem("10M Tri Stress", "10m")
-        self._preset_combo.currentIndexChanged.connect(
-            lambda idx: self._load_preset(self._preset_combo.itemData(idx))
-        )
-        bar.addWidget(self._preset_combo)
         return bar
 
     # ------------------------------------------------------------------
@@ -516,47 +743,8 @@ class MatCadMainWindow(QMainWindow):
         root_v.setContentsMargins(0, 0, 0, 0)
         root_v.setSpacing(0)
 
-        layout_bar = QFrame(root)
-        layout_bar.setObjectName("ModoLayoutBar")
-        lb_lay = QHBoxLayout(layout_bar)
-        lb_lay.setContentsMargins(4, 0, 6, 0)
-        lb_lay.setSpacing(1)
-
-        self._layout_group = QButtonGroup(self)
-        self._layout_group.setExclusive(True)
-        for idx, (lid, label, target_tool_tab) in enumerate(MODO_LAYOUT_TABS):
-            b = QToolButton(layout_bar)
-            b.setObjectName("LayoutTabBtn")
-            b.setText(label)
-            b.setCheckable(True)
-            b.setChecked(idx == 0)
-            b.clicked.connect(
-                lambda _=False, layout_id=lid, tab=target_tool_tab: self._switch_modo_layout(layout_id, tab)
-            )
-            self._layout_group.addButton(b)
-            lb_lay.addWidget(b)
-
-        lb_lay.addStretch()
-        btn_pie = QToolButton(layout_bar)
-        btn_pie.setObjectName("LayoutTabBtn")
-        btn_pie.setText("Pie (Ctrl+Space)")
-        btn_pie.clicked.connect(self._open_pie_menu)
-        lb_lay.addWidget(btn_pie)
-
-        btn_prefs = QToolButton(layout_bar)
-        btn_prefs.setObjectName("LayoutTabBtn")
-        btn_prefs.setText("Preferences")
-        btn_prefs.clicked.connect(lambda: self.open_preferences(PreferencesDialog.PAGE_GPU))
-        lb_lay.addWidget(btn_prefs)
-
-        btn_palette = QToolButton(layout_bar)
-        btn_palette.setObjectName("LayoutTabBtn")
-        btn_palette.setText("Commands")
-        btn_palette.clicked.connect(self._open_command_palette)
-        lb_lay.addWidget(btn_palette)
-
-        root_v.addWidget(layout_bar)
-        root_v.addWidget(self._build_modo_modes_bar())
+        self._modes_bar = self._build_modo_modes_bar()
+        root_v.addWidget(self._modes_bar)
 
         self._h_splitter = QSplitter(Qt.Orientation.Horizontal, root)
 
@@ -570,19 +758,19 @@ class MatCadMainWindow(QMainWindow):
         self._h_splitter.setStretchFactor(0, 0)
         self._h_splitter.setStretchFactor(1, 1)
         self._h_splitter.setStretchFactor(2, 0)
-        self._h_splitter.setSizes([278, 912, 290])
+        self._h_splitter.setSizes([194, 1022, 224])
 
         root_v.addWidget(self._h_splitter, 1)
         self.setCentralWidget(root)
 
     # ------------------------------------------------------------------
-    # Left Dock: Equal-Width 10-Tab Rail + Grouped Toolset Palette + Live Tool Properties
+    # Left Dock: Blender-Style 30px Icon Rail + Grouped Toolset Palette + Live Tool Properties
     # ------------------------------------------------------------------
     def _build_left_modo_tool_dock(self) -> QWidget:
         dock = QFrame()
         dock.setObjectName("PanelSurface")
-        dock.setMinimumWidth(248)
-        dock.setMaximumWidth(340)
+        dock.setMinimumWidth(164)
+        dock.setMaximumWidth(248)
         outer = QVBoxLayout(dock)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -596,10 +784,23 @@ class MatCadMainWindow(QMainWindow):
 
         rail = QFrame(top_box)
         rail.setObjectName("ModoToolRail")
-        rail.setFixedWidth(82)
+        rail.setFixedWidth(30)
         rail_lay = QVBoxLayout(rail)
-        rail_lay.setContentsMargins(0, 0, 0, 0)
-        rail_lay.setSpacing(0)
+        rail_lay.setContentsMargins(2, 3, 2, 3)
+        rail_lay.setSpacing(1)
+
+        rail_icon_map = {
+            "Basic": "tab_basic",
+            "Mesh Edit": "tab_mesh_edit",
+            "Vertex": "tab_vertex",
+            "Edge": "tab_edge",
+            "Polygon": "tab_polygon",
+            "Duplicate": "tab_duplicate",
+            "Deform": "tab_deform",
+            "Sculpt": "tab_sculpt",
+            "UV": "tab_uv",
+            "Snaps": "tab_snaps",
+        }
 
         self._rail_group = QButtonGroup(self)
         self._rail_group.setExclusive(True)
@@ -610,10 +811,14 @@ class MatCadMainWindow(QMainWindow):
             self._rail_tab_index[tab_name] = idx
             rbtn = QToolButton(rail)
             rbtn.setObjectName("ModoRailTab")
-            rbtn.setText(tab_name)
+            rbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            icon_name = rail_icon_map.get(tab_name, "tab_basic")
+            rbtn.setIcon(get_icon(icon_name, color="#b4bcc8", active_color="#82c4f8", size=14))
+            rbtn.setIconSize(QSize(14, 14))
+            rbtn.setToolTip(f"{tab_name} Tools")
+            rbtn.setFixedSize(26, 24)
             rbtn.setCheckable(True)
             rbtn.setChecked(idx == 0)
-            rbtn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             rbtn.clicked.connect(lambda _=False, i=idx: self._tool_pages.setCurrentIndex(i))
             self._rail_group.addButton(rbtn, idx)
             self._rail_buttons.append(rbtn)
@@ -632,7 +837,7 @@ class MatCadMainWindow(QMainWindow):
         props_lay.setSpacing(0)
 
         hdr_row = QHBoxLayout()
-        hdr_row.setContentsMargins(6, 2, 4, 2)
+        hdr_row.setContentsMargins(5, 2, 3, 2)
         self._tool_props_hdr = QLabel("TOOL PROPERTIES")
         self._tool_props_hdr.setObjectName("SubHeader")
         self._drop_tool_btn = QPushButton("Drop")
@@ -653,14 +858,14 @@ class MatCadMainWindow(QMainWindow):
         self._tool_props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._tool_props_body = QWidget()
         self._tool_props_v = QVBoxLayout(self._tool_props_body)
-        self._tool_props_v.setContentsMargins(6, 5, 6, 6)
-        self._tool_props_v.setSpacing(4)
+        self._tool_props_v.setContentsMargins(4, 4, 4, 4)
+        self._tool_props_v.setSpacing(3)
         self._tool_props_scroll.setWidget(self._tool_props_body)
         props_lay.addWidget(self._tool_props_scroll, 1)
 
         v_split.addWidget(top_box)
         v_split.addWidget(props_frame)
-        v_split.setSizes([495, 290])
+        v_split.setSizes([510, 275])
 
         outer.addWidget(v_split)
         return dock
@@ -673,8 +878,8 @@ class MatCadMainWindow(QMainWindow):
 
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(5, 4, 5, 6)
-        lay.setSpacing(6)
+        lay.setContentsMargins(3, 3, 3, 4)
+        lay.setSpacing(4)
 
         sections: dict[str, list[ModoToolSpec]] = {}
         for s in specs:
@@ -684,12 +889,12 @@ class MatCadMainWindow(QMainWindow):
             box = QGroupBox(sec_name.replace("&", "&&"))
             box.setObjectName("ToolsetBox")
             grid = QGridLayout(box)
-            grid.setContentsMargins(4, 6, 4, 4)
-            grid.setHorizontalSpacing(3)
-            grid.setVerticalSpacing(3)
+            grid.setContentsMargins(3, 4, 3, 3)
+            grid.setHorizontalSpacing(2)
+            grid.setVerticalSpacing(2)
 
             for i, spec in enumerate(sec_specs):
-                btn = QPushButton(spec.label)
+                btn = QPushButton(spec.label.replace("&", "&&"))
                 btn.setObjectName("ToolBtn")
                 btn.setCheckable(True)
                 btn.setProperty("live", "true" if spec.implemented else "false")
@@ -707,14 +912,25 @@ class MatCadMainWindow(QMainWindow):
         scroll.setWidget(page)
         return scroll
 
-    def _show_tool_properties(self, spec: ModoToolSpec | None) -> None:
-        while self._tool_props_v.count():
-            item = self._tool_props_v.takeAt(0)
+    @staticmethod
+    def _clear_layout_immediately(layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
+            elif item.layout() is not None:
+                MatCadMainWindow._clear_layout_immediately(item.layout())
+
+    def _show_tool_properties(
+        self, spec: ModoToolSpec | None, live_params: dict[str, Any] | None = None
+    ) -> None:
+        self._clear_layout_immediately(self._tool_props_v)
         self._tool_param_editors.clear()
 
+        is_interactive = bool(self._session.is_interactive_tool_active())
         if spec is None:
             self._tool_props_hdr.setText("TOOL PROPERTIES — SELECT")
             info = QLabel("Click to pick or LMB-drag to box-select (Shift=Add, Ctrl=Sub). Press W/E/R/Y for 3D gizmos.")
@@ -722,7 +938,7 @@ class MatCadMainWindow(QMainWindow):
             info.setObjectName("HintLabel")
             self._tool_props_v.addWidget(info)
         else:
-            badge = "LIVE" if spec.implemented else spec.phase
+            badge = "LIVE" if (is_interactive or spec.implemented) else spec.phase
             self._tool_props_hdr.setText(f"{spec.label.upper()}  [{badge}]")
             desc = QLabel(spec.description)
             desc.setWordWrap(True)
@@ -733,21 +949,110 @@ class MatCadMainWindow(QMainWindow):
                 pform = QFormLayout()
                 pform.setContentsMargins(0, 3, 0, 3)
                 pform.setSpacing(3)
+                self._syncing_tool_props = True
                 for p in spec.params:
-                    val = QLineEdit(p.default)
-                    val.setReadOnly(not spec.implemented)
-                    val.setPlaceholderText(p.unit)
-                    if p.key:
-                        self._tool_param_editors[p.key] = val
-                    lbl_txt = f"{p.name} ({p.unit}):" if p.unit else f"{p.name}:"
-                    pform.addRow(lbl_txt, val)
+                    key = p.key or p.name
+                    raw_val = live_params.get(key, p.default) if live_params else p.default
+                    d_low = p.default.strip().lower()
+                    if d_low in ("true", "false"):
+                        chk = QCheckBox(p.name)
+                        if isinstance(raw_val, bool):
+                            chk.setChecked(raw_val)
+                        else:
+                            chk.setChecked(str(raw_val).strip().lower() in ("true", "1", "yes"))
+                        chk.setEnabled(spec.implemented)
+                        chk.toggled.connect(self._on_tool_prop_widget_changed)
+                        if p.key:
+                            self._tool_param_editors[p.key] = chk
+                        pform.addRow("", chk)
+                    elif key in INT_TOOL_PARAM_KEYS:
+                        sp = QSpinBox()
+                        sp.setEnabled(spec.implemented)
+                        if key == "axis":
+                            sp.setRange(0, 2)
+                        elif key == "clear_side":
+                            sp.setRange(-1, 1)
+                        elif key == "levels":
+                            sp.setRange(1, 3)
+                        elif key in ("nx", "ny", "nz"):
+                            sp.setRange(1, 12)
+                        elif key == "subdivs":
+                            sp.setRange(1, 24)
+                        else:
+                            sp.setRange(1, 64)
+                        try:
+                            sp.setValue(int(round(float(raw_val))))
+                        except (TypeError, ValueError):
+                            sp.setValue(1)
+                        sp.valueChanged.connect(self._on_tool_prop_widget_changed)
+                        if p.key:
+                            self._tool_param_editors[p.key] = sp
+                        pform.addRow(f"{p.name}:", sp)
+                    else:
+                        dsp = QDoubleSpinBox()
+                        dsp.setEnabled(spec.implemented)
+                        dsp.setDecimals(3 if key in ("inset", "width", "distance", "offset", "shift", "slide", "factor") else 2)
+                        if key in ("profile", "influence"):
+                            dsp.setRange(0.0, 1.0); dsp.setSingleStep(0.05)
+                        elif key in ("slide",):
+                            dsp.setRange(-0.46, 0.46); dsp.setSingleStep(0.02)
+                        elif key in ("pinch",):
+                            dsp.setRange(-0.8, 0.8); dsp.setSingleStep(0.05)
+                        elif key in ("factor",):
+                            dsp.setRange(-0.95, 0.95); dsp.setSingleStep(0.05)
+                        elif key in ("angle", "twist"):
+                            dsp.setRange(-360.0, 360.0); dsp.setSingleStep(5.0)
+                        elif key == "max_angle":
+                            dsp.setRange(1.0, 179.0); dsp.setSingleStep(2.0)
+                        elif key == "weight":
+                            dsp.setRange(0.0, 100.0); dsp.setSingleStep(5.0)
+                        elif key in ("inset", "width"):
+                            dsp.setRange(0.002, 2.0); dsp.setSingleStep(0.01)
+                        elif key in ("size", "radius", "major_r", "minor_r", "height"):
+                            dsp.setRange(0.05, 10.0); dsp.setSingleStep(0.05)
+                        elif key == "strength":
+                            dsp.setRange(0.02, 2.0); dsp.setSingleStep(0.05)
+                        else:
+                            dsp.setRange(-10.0, 10.0); dsp.setSingleStep(0.05)
+                        if p.unit:
+                            dsp.setSuffix(f" {p.unit}")
+                        try:
+                            dsp.setValue(float(raw_val))
+                        except (TypeError, ValueError):
+                            dsp.setValue(0.0)
+                        dsp.valueChanged.connect(self._on_tool_prop_widget_changed)
+                        if p.key:
+                            self._tool_param_editors[p.key] = dsp
+                        pform.addRow(f"{p.name}:", dsp)
+                self._syncing_tool_props = False
                 wrap = QWidget()
                 wrap.setLayout(pform)
                 self._tool_props_v.addWidget(wrap)
 
-            # Live Apply button for parametric modeling / deform / numeric transform tools
-            if spec.implemented and (
-                spec.params or spec.id.startswith(("edit.", "poly.", "edge.", "vert.", "def.", "dup."))
+            # Prominent OK (Enter) & Cancel (Esc) row for active interactive tool handles
+            if is_interactive:
+                btn_row = QWidget()
+                br_h = QHBoxLayout(btn_row)
+                br_h.setContentsMargins(0, 4, 0, 2)
+                br_h.setSpacing(4)
+                ok_btn = QPushButton("OK (Enter)")
+                ok_btn.setObjectName("ToolOkBtn")
+                ok_btn.setToolTip("Commit interactive tool changes (Enter)")
+                ok_btn.clicked.connect(lambda: self._commit_interactive_tool())
+                cancel_btn = QPushButton("Cancel (Esc)")
+                cancel_btn.setObjectName("ToolCancelBtn")
+                cancel_btn.setToolTip("Revert preview & drop tool (Esc)")
+                cancel_btn.clicked.connect(self._cancel_interactive_tool)
+                br_h.addWidget(ok_btn, 1)
+                br_h.addWidget(cancel_btn, 1)
+                self._tool_props_v.addWidget(btn_row)
+
+                tip = QLabel("Drag 3D handle or viewport to adjust live. Ctrl+Wheel adjusts steps.")
+                tip.setWordWrap(True)
+                tip.setStyleSheet("color: #8cc2ec; font-size: 9.5px;")
+                self._tool_props_v.addWidget(tip)
+            elif spec.implemented and (
+                spec.params or spec.id.startswith(("edit.", "poly.", "edge.", "vert.", "def.", "dup.", "uv."))
             ):
                 apply_btn = QPushButton(f"Apply {spec.label}")
                 apply_btn.setObjectName("DropToolBtn")
@@ -757,7 +1062,7 @@ class MatCadMainWindow(QMainWindow):
             if not spec.implemented:
                 note = QLabel(f"Scheduled for {spec.phase} — see ROADMAP.md")
                 note.setWordWrap(True)
-                note.setStyleSheet("color: #f0a452; font-size: 10px;")
+                note.setStyleSheet("color: #8cc2ec; font-size: 10px;")
                 self._tool_props_v.addWidget(note)
 
         fbox = QGroupBox("Falloff / Exposure")
@@ -784,21 +1089,54 @@ class MatCadMainWindow(QMainWindow):
     def _collect_tool_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {}
         for k, ed in self._tool_param_editors.items():
-            txt = ed.text().strip()
-            try:
-                if "." in txt:
-                    params[k] = float(txt)
-                else:
-                    params[k] = int(txt)
-            except ValueError:
+            if isinstance(ed, QCheckBox):
+                params[k] = bool(ed.isChecked())
+            elif isinstance(ed, QSpinBox):
+                params[k] = int(ed.value())
+            elif isinstance(ed, QDoubleSpinBox):
+                params[k] = float(ed.value())
+            elif isinstance(ed, QLineEdit):
+                txt = ed.text().strip()
                 try:
-                    params[k] = float(txt)
+                    params[k] = float(txt) if "." in txt else int(txt)
                 except ValueError:
                     params[k] = txt
         return params
 
+    def _sync_tool_prop_widgets(self, params: dict[str, Any]) -> None:
+        if not params:
+            return
+        self._syncing_tool_props = True
+        for k, v in params.items():
+            ed = self._tool_param_editors.get(k)
+            if ed is None:
+                continue
+            if isinstance(ed, QCheckBox):
+                ed.setChecked(bool(v))
+            elif isinstance(ed, QSpinBox):
+                try:
+                    ed.setValue(int(round(float(v))))
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(ed, QDoubleSpinBox):
+                try:
+                    ed.setValue(float(v))
+                except (TypeError, ValueError):
+                    pass
+        self._syncing_tool_props = False
+        self.request_render_all()
+
+    def _on_tool_prop_widget_changed(self, *_args) -> None:
+        if self._syncing_tool_props or not self._session.is_interactive_tool_active():
+            return
+        params = self._collect_tool_params()
+        res = self._session.update_interactive_tool_params(params)
+        if res.get("ok"):
+            self._refresh_properties()
+            self.request_render_all()
+
     # ------------------------------------------------------------------
-    # Center: Single / Dual / Quad Multi-Viewport Area + Show/Hide Console Drawer
+    # Center: Single / Dual / Quad Multi-Viewport + UV/Paint/Render/Animate Views + Console Drawer
     # ------------------------------------------------------------------
     def _build_center_viewport_and_console(self) -> QWidget:
         self._center_v_split = QSplitter(Qt.Orientation.Vertical)
@@ -821,12 +1159,16 @@ class MatCadMainWindow(QMainWindow):
                 initial_shading=shading_key,
             )
             pane.activated.connect(self._set_active_pane)
-            pane.maximize_requested.connect(self._toggle_maximize_pane)
+            pane.layout_requested.connect(self._set_viewport_layout)
+            pane.settings_requested.connect(self._open_viewport_settings)
             pane.shading_changed.connect(lambda p, m: self._log(f"Viewport {p + 1} shading: {m}"))
             pane.view_changed.connect(lambda p, v: self._log(f"Viewport {p + 1} view: {v.capitalize()}"))
             pane.canvas.stats_updated.connect(self._on_stats_updated)
             pane.canvas.pick_completed.connect(self._on_pick_completed)
             pane.canvas.transform_changed.connect(self._on_gizmo_transform_changed)
+            pane.canvas.tool_params_updated.connect(self._sync_tool_prop_widgets)
+            pane.canvas.tool_commit_requested.connect(self._commit_interactive_tool)
+            pane.canvas.tool_cancel_requested.connect(self._cancel_interactive_tool)
             pane.canvas.files_dropped.connect(self._on_files_dropped)
             self._viewport_panes.append(pane)
 
@@ -839,14 +1181,62 @@ class MatCadMainWindow(QMainWindow):
         self._vp_v_split.addWidget(self._vp_bot_split)
         self._vp_v_split.setSizes([500, 500])
 
+        # Dedicated side-by-side 2D UV Editor (shown in UV layout)
+        self._uv_pane = UvViewportPane(self._session)
+        self._uv_pane.uv_projected.connect(lambda msg: (self._log(msg), self.request_render_all()))
+        self._uv_pane.hide()
+
+        self._center_vp_row = QSplitter(Qt.Orientation.Horizontal)
+        self._center_vp_row.addWidget(self._vp_v_split)
+        self._center_vp_row.addWidget(self._uv_pane)
+        self._center_vp_row.setSizes([560, 400])
+
+        # Dedicated Paint / Render / Animate bars around viewport row
+        self._paint_bar = PaintViewportBar(self._session)
+        self._paint_bar.material_changed.connect(lambda msg: (self.refresh_all(), self._log(msg)))
+        self._paint_bar.hide()
+
+        self._render_bar = RenderViewportBar(self._session)
+        self._render_bar.set_image_provider(lambda: self.viewport._last_qimage)
+        self._render_bar.render_requested.connect(self.render_visible_viewports)
+        self._render_bar.exposure_changed.connect(self._on_render_exposure_changed)
+        self._render_bar.aa_changed.connect(self._on_render_aa_changed)
+        self._render_bar.hide()
+
+        self._animate_bar = AnimateTimelineBar(self._session)
+        self._animate_bar.frame_changed.connect(lambda _f: (self._refresh_properties(), self.request_render_all()))
+        self._animate_bar.hide()
+
+        self._vp_stage = QWidget()
+        stage_v = QVBoxLayout(self._vp_stage)
+        stage_v.setContentsMargins(0, 0, 0, 0)
+        stage_v.setSpacing(0)
+        stage_v.addWidget(self._paint_bar)
+        stage_v.addWidget(self._render_bar)
+        stage_v.addWidget(self._center_vp_row, 1)
+        stage_v.addWidget(self._animate_bar)
+
         self._bottom_drawer = self._build_command_history_drawer()
 
-        self._center_v_split.addWidget(self._vp_v_split)
+        self._center_v_split.addWidget(self._vp_stage)
         self._center_v_split.addWidget(self._bottom_drawer)
         self._center_v_split.setStretchFactor(0, 6)
         self._center_v_split.setStretchFactor(1, 1)
         self._center_v_split.setSizes([695, 110])
         return self._center_v_split
+
+    def _on_render_exposure_changed(self, exp: float) -> None:
+        self._settings.exposure = float(exp)
+        if hasattr(self, "_exposure_slider"):
+            self._exposure_slider.blockSignals(True)
+            self._exposure_slider.setValue(int(round(exp * 100)))
+            self._exposure_slider.blockSignals(False)
+        self._apply_render_flags()
+
+    def _on_render_aa_changed(self, enabled: bool) -> None:
+        self._settings.edge_antialiasing = bool(enabled)
+        self._push_global_display_settings(self._settings)
+        self.request_render_all()
 
     def _build_command_history_drawer(self) -> QTabWidget:
         tabs = QTabWidget()
@@ -924,7 +1314,7 @@ class MatCadMainWindow(QMainWindow):
         self._sync_console_drawer()
 
     # ------------------------------------------------------------------
-    # Multi-Viewport Layout Switching (Single / Dual / Quad / Maximize)
+    # Multi-Viewport Layout Switching (Single / Dual / Quad) + Per-Viewport Settings
     # ------------------------------------------------------------------
     def _set_active_pane(self, pane_id: int) -> None:
         self._active_pane_id = max(0, min(3, int(pane_id)))
@@ -937,10 +1327,8 @@ class MatCadMainWindow(QMainWindow):
             mode = "single"
         self._viewport_layout_mode = mode
 
-        if mode in self._vp_layout_btns:
-            self._vp_layout_btns[mode].blockSignals(True)
-            self._vp_layout_btns[mode].setChecked(True)
-            self._vp_layout_btns[mode].blockSignals(False)
+        for p in self._viewport_panes:
+            p.set_layout_mode(mode)
 
         p0, p1, p2, p3 = self._viewport_panes
         if mode == "single":
@@ -978,22 +1366,40 @@ class MatCadMainWindow(QMainWindow):
 
         self.request_render_all()
 
-    def _toggle_maximize_pane(self, pane_id: int) -> None:
+    def _open_viewport_settings(self, pane_id: int) -> None:
         self._set_active_pane(pane_id)
-        if self._viewport_layout_mode == "single":
-            target = self._pre_max_layout if self._pre_max_layout in ("dual", "quad") else "quad"
-            self._set_viewport_layout(target)
-        else:
-            self._pre_max_layout = self._viewport_layout_mode
-            self._set_viewport_layout("single")
+        cur = self._session.get_pane_settings(pane_id)
+
+        def _apply_local(ovr: dict[str, Any]) -> None:
+            self._session.set_pane_settings(pane_id, ovr)
+            if ovr.get("use_local_grid"):
+                self._viewport_panes[pane_id].set_grid_visible(bool(ovr.get("show_grid", True)))
+            self._viewport_panes[pane_id].canvas.request_render()
+            self._log(f"Updated local overrides for Viewport {pane_id + 1}")
+
+        def _reset_local() -> None:
+            self._session.reset_pane_settings(pane_id)
+            self._viewport_panes[pane_id].set_grid_visible(self._settings.show_grid)
+            self._viewport_panes[pane_id].canvas.request_render()
+            self._log(f"Reset Viewport {pane_id + 1} settings to global Preferences")
+
+        dlg = ViewportSettingsDialog(
+            pane_id=pane_id,
+            pane_settings=cur,
+            global_settings=self._settings,
+            on_apply=_apply_local,
+            on_reset=_reset_local,
+            parent=self,
+        )
+        dlg.exec()
 
     # ------------------------------------------------------------------
     # Right Dock (Items / Shader Tree / I/O over Properties / Tool Pipe / Lists)
     # ------------------------------------------------------------------
     def _build_right_modo_docks(self) -> QWidget:
         v_split = QSplitter(Qt.Orientation.Vertical)
-        v_split.setMinimumWidth(256)
-        v_split.setMaximumWidth(370)
+        v_split.setMinimumWidth(204)
+        v_split.setMaximumWidth(320)
 
         self._right_top_tabs = QTabWidget()
         self._right_top_tabs.addTab(self._build_items_tab(), "Items")
@@ -1007,14 +1413,14 @@ class MatCadMainWindow(QMainWindow):
 
         v_split.addWidget(self._right_top_tabs)
         v_split.addWidget(self._right_bot_tabs)
-        v_split.setSizes([360, 440])
+        v_split.setSizes([350, 440])
         return v_split
 
     def _build_items_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(4)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(3)
 
         self._item_filter = QLineEdit()
         self._item_filter.setPlaceholderText("Filter Items...")
@@ -1025,7 +1431,9 @@ class MatCadMainWindow(QMainWindow):
         self._item_tree.setHeaderLabels(["Item", "Tris"])
         self._item_tree.setAlternatingRowColors(True)
         self._item_tree.setRootIsDecorated(False)
-        self._item_tree.setColumnWidth(0, 170)
+        self._item_tree.header().setStretchLastSection(False)
+        self._item_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self._item_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self._item_tree.itemClicked.connect(self._on_item_clicked)
         self._item_tree.itemDoubleClicked.connect(lambda *_: self._frame_selected())
         self._item_tree.itemChanged.connect(self._on_item_changed)
@@ -1035,19 +1443,21 @@ class MatCadMainWindow(QMainWindow):
     def _build_shader_tree_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(4)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(3)
 
         self._shader_tree = QTreeWidget()
         self._shader_tree.setHeaderLabels(["Render / Material Layer", "Type"])
         self._shader_tree.setAlternatingRowColors(True)
-        self._shader_tree.setColumnWidth(0, 160)
+        self._shader_tree.header().setStretchLastSection(False)
+        self._shader_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self._shader_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         lay.addWidget(self._shader_tree, 1)
 
         pbox = QGroupBox("Maya + Modo Shader Presets")
         pgrid = QGridLayout(pbox)
-        pgrid.setContentsMargins(4, 5, 4, 4)
-        pgrid.setSpacing(3)
+        pgrid.setContentsMargins(3, 4, 3, 3)
+        pgrid.setSpacing(2)
         for idx, (key, (title, _, _, _)) in enumerate(SHADER_PRESETS.items()):
             b = QPushButton(title)
             b.clicked.connect(lambda _=False, k=key: self._apply_shader_preset(k))
@@ -1058,8 +1468,8 @@ class MatCadMainWindow(QMainWindow):
     def _build_io_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(5)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
 
         b_imp = QPushButton("Import OBJ / STL / glTF / GLB...")
         b_imp.clicked.connect(self._open_import_dialog)
@@ -1089,16 +1499,16 @@ class MatCadMainWindow(QMainWindow):
 
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(5, 5, 5, 6)
-        lay.setSpacing(5)
+        lay.setContentsMargins(3, 3, 3, 4)
+        lay.setSpacing(4)
 
         tbox = QGroupBox("Transform (Item)")
         tform = QFormLayout(tbox)
-        tform.setContentsMargins(4, 5, 4, 4)
-        tform.setSpacing(3)
+        tform.setContentsMargins(3, 4, 3, 3)
+        tform.setSpacing(2)
 
         self._item_name_lbl = QLabel("(none)")
-        self._item_name_lbl.setStyleSheet("color: #f0821e; font-weight: 700;")
+        self._item_name_lbl.setStyleSheet("color: #7ec4f8; font-weight: 700;")
         tform.addRow("Item:", self._item_name_lbl)
 
         def _make_xyz_row(mn: float, mx: float, step: float, dec: int, default: float) -> tuple[QHBoxLayout, list[QDoubleSpinBox]]:
@@ -1113,7 +1523,7 @@ class MatCadMainWindow(QMainWindow):
                 sp.setDecimals(dec)
                 sp.setValue(default)
                 sp.setPrefix(f"{axis} ")
-                sp.setMinimumWidth(56)
+                sp.setMinimumWidth(44)
                 sp.valueChanged.connect(self._apply_transform_from_ui)
                 spins.append(sp)
                 row.addWidget(sp)
@@ -1232,7 +1642,7 @@ class MatCadMainWindow(QMainWindow):
         self._btn_toggle_cmd.setText("Cmd History")
         self._btn_toggle_cmd.setToolTip("Show / Hide Command History (Ctrl+`)")
         self._btn_toggle_cmd.setCheckable(True)
-        self._btn_toggle_cmd.setChecked(True)
+        self._btn_toggle_cmd.setChecked(False)
         self._btn_toggle_cmd.toggled.connect(self._set_cmd_history_visible)
         sb.addPermanentWidget(self._btn_toggle_cmd)
 
@@ -1241,7 +1651,7 @@ class MatCadMainWindow(QMainWindow):
         self._btn_toggle_py.setText("Python")
         self._btn_toggle_py.setToolTip("Show / Hide Python Script Console (Ctrl+Shift+Y)")
         self._btn_toggle_py.setCheckable(True)
-        self._btn_toggle_py.setChecked(True)
+        self._btn_toggle_py.setChecked(False)
         self._btn_toggle_py.toggled.connect(self._set_python_script_visible)
         sb.addPermanentWidget(self._btn_toggle_py)
 
@@ -1267,6 +1677,18 @@ class MatCadMainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def _push_global_display_settings(self, s: AppSettings) -> None:
+        self._session.set_global_display_settings({
+            "vertex_point_size": float(s.vertex_point_size),
+            "edge_thickness": float(s.edge_thickness),
+            "edge_antialiasing": bool(s.edge_antialiasing),
+            "override_shading_color": bool(s.override_shading_color),
+            "shading_color": hex_to_rgb01(s.shading_color),
+            "wire_color": hex_to_rgb01(s.wire_color),
+            "vertex_color": hex_to_rgb01(s.vertex_color),
+            "selection_color": hex_to_rgb01(s.selection_color),
+        })
+
     def _apply_settings(self, s: AppSettings, allow_backend_switch: bool = True) -> None:
         prev_backend = self._settings.gpu_backend
         prev_theme = self._settings.ui_theme
@@ -1281,6 +1703,8 @@ class MatCadMainWindow(QMainWindow):
         if allow_backend_switch and s.gpu_backend != prev_backend:
             self._switch_backend(s.gpu_backend)
 
+        self._push_global_display_settings(s)
+
         self._session.set_grid_settings(
             s.grid_infinite,
             s.grid_extent,
@@ -1292,7 +1716,8 @@ class MatCadMainWindow(QMainWindow):
             s.grid_show_axes,
         )
         for pane in self._viewport_panes:
-            pane.set_grid_visible(s.show_grid)
+            if not self._session.get_pane_settings(pane.pane_id).get("use_local_grid", False):
+                pane.set_grid_visible(s.show_grid)
 
         self._session.set_hdr_tonemap(s.hdr_tonemap)
         self._session.set_render_flags(
@@ -1306,6 +1731,8 @@ class MatCadMainWindow(QMainWindow):
             self._exposure_slider.blockSignals(True)
             self._exposure_slider.setValue(int(round(s.exposure * 100)))
             self._exposure_slider.blockSignals(False)
+        if hasattr(self, "_render_bar"):
+            self._render_bar.sync_settings(s.exposure, s.edge_antialiasing)
 
         interval_ms = 8 if s.high_refresh else 16
         for pane in self._viewport_panes:
@@ -1322,6 +1749,13 @@ class MatCadMainWindow(QMainWindow):
     # Command Palette & Modo Radial Pie Menu (Ctrl+Space)
     # ------------------------------------------------------------------
     def _register_shortcuts_and_palette(self) -> None:
+        self._sc_return = QShortcut(QKeySequence(Qt.Key.Key_Return), self)
+        self._sc_return.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_return.activated.connect(self._on_enter_pressed)
+        self._sc_enter = QShortcut(QKeySequence(Qt.Key.Key_Enter), self)
+        self._sc_enter.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_enter.activated.connect(self._on_enter_pressed)
+
         self._commands = [
             PaletteCommand("Gizmo", "Select Tool (Drop Gizmo)", "Q", lambda: self._set_gizmo_tool("none")),
             PaletteCommand("Gizmo", "Move Gizmo", "W", lambda: self._set_gizmo_tool("move")),
@@ -1350,6 +1784,7 @@ class MatCadMainWindow(QMainWindow):
             PaletteCommand("View", "Frame Selected", "F", self._frame_selected),
             PaletteCommand("View", "Toggle Workplane Grid", "G", self._toggle_grid),
             PaletteCommand("View", "Toggle Falloff Heatmap", "H", self._toggle_heatmap),
+            PaletteCommand("Shading", "Solid (Blender)", "", lambda: self._set_shading("solid")),
             PaletteCommand("Shading", "Advanced (PBR)", "", lambda: self._set_shading("pbr")),
             PaletteCommand("Shading", "Default (Modo Clay)", "", lambda: self._set_shading("clay")),
             PaletteCommand("Shading", "Maya Shaded + Wire", "", lambda: self._set_shading("shaded_wire")),
@@ -1437,7 +1872,35 @@ class MatCadMainWindow(QMainWindow):
         if spec is not None:
             self._activate_modo_tool(spec)
 
+    def _default_params_for_spec(self, spec: ModoToolSpec) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        for p in spec.params:
+            if not p.key:
+                continue
+            d_low = p.default.strip().lower()
+            if d_low == "true":
+                params[p.key] = True
+            elif d_low == "false":
+                params[p.key] = False
+            elif p.key in INT_TOOL_PARAM_KEYS:
+                try:
+                    params[p.key] = int(round(float(p.default)))
+                except ValueError:
+                    params[p.key] = 1
+            else:
+                try:
+                    params[p.key] = float(p.default)
+                except ValueError:
+                    params[p.key] = p.default
+        return params
+
     def _activate_modo_tool(self, spec: ModoToolSpec) -> None:
+        # Commit any different active interactive tool before activating another
+        if self._session.is_interactive_tool_active() and (
+            self._active_tool is None or self._active_tool.id != spec.id
+        ):
+            self._commit_interactive_tool(silent=True)
+
         # 1. Selection & Gizmo tools
         if spec.id == "sel.select":
             self._set_gizmo_tool("none"); return
@@ -1468,45 +1931,27 @@ class MatCadMainWindow(QMainWindow):
             self._run_selection_op(sel_map[spec.id])
             return
 
-        # 2. Primitives
-        prim_map = {
-            "prim.cube": "cube",
-            "prim.sphere": "sphere",
-            "prim.torus": "torus",
-            "prim.cylinder": "cylinder",
-            "prim.plane": "plane",
-            "prim.cone": "cone",
-            "prim.capsule": "capsule",
-            "prim.pen": "pen",
-        }
-        if spec.id in prim_map:
-            self._add_primitive(prim_map[spec.id])
+        # 2. Primitives (pen stays immediate; parameterized primitives spawn interactive handles!)
+        if spec.id == "prim.pen":
+            self._add_primitive("pen")
             return
 
-        # 3. Sub-D Toggle & Workplane / Snap tools
+        # 3. UV Projection, Sub-D Toggle & Workplane / Snap tools
+        if spec.id == "uv.project":
+            res = self._session.project_active_mesh_uvs("box")
+            self._uv_pane.refresh_uvs()
+            self._log(res.get("message", "Projected UVs (box)"))
+            self.request_render_all()
+            return
         if spec.id == "poly.subd_toggle":
             self._toggle_subd_preview()
             return
-        if spec.id == "snap.grid":
-            self._btn_snap.setChecked(True)
-            self._session.set_snapping("grid", 0.25)
-            self._current_snap = "Grid (0.25m)"
-            self._refresh_tool_pipe_table()
-            self._log("Snapping: Grid (0.25m)")
-            return
-        if spec.id == "snap.vertex":
-            self._btn_snap.setChecked(True)
-            self._session.set_snapping("vertex", 0.25)
-            self._current_snap = "Vertex"
-            self._refresh_tool_pipe_table()
-            self._log("Snapping: Vertex")
-            return
-        if spec.id == "snap.edge":
-            self._btn_snap.setChecked(True)
-            self._session.set_snapping("midpoint", 0.25)
-            self._current_snap = "Midpoint"
-            self._refresh_tool_pipe_table()
-            self._log("Snapping: Edge / Midpoint")
+        if spec.id in ("snap.grid", "snap.vertex", "snap.edge"):
+            key_map = {"snap.grid": "grid", "snap.vertex": "vertex", "snap.edge": "midpoint"}
+            sk = key_map[spec.id]
+            idx = self._snap_combo.findData(sk)
+            if idx >= 0:
+                self._snap_combo.setCurrentIndex(idx)
             return
         if spec.id == "snap.wp_align":
             msg = self._session.align_workplane_to_selection()
@@ -1527,7 +1972,7 @@ class MatCadMainWindow(QMainWindow):
             self._log("Workplane reset to World XZ")
             return
 
-        # 4. Highlight active tool & show live Tool Properties
+        # 4. Highlight active tool
         for tid, btn in self._tool_buttons.items():
             btn.blockSignals(True)
             btn.setChecked(tid == spec.id)
@@ -1535,15 +1980,61 @@ class MatCadMainWindow(QMainWindow):
         self._active_tool = spec
         for p in self._viewport_panes:
             p.canvas.set_active_tool_label(spec.label if spec.implemented else f"{spec.label} ({spec.phase})")
-        self._show_tool_properties(spec)
-        self._refresh_tool_pipe_table()
 
         if not spec.implemented:
+            self._show_tool_properties(spec)
+            self._refresh_tool_pipe_table()
             self._log(f"Selected '{spec.label}' ({spec.category}) — UI placement ready ({spec.phase})")
             return
 
-        # 5. Execute immediate Phase 2 C++20 modeling op right away (and user can tweak params & click Apply again!)
+        # 5. Live Interactive 3D Tool Handle Preview (OK/Enter to commit, Esc to revert & drop)
+        if spec.id in INTERACTIVE_TOOL_IDS:
+            defaults = self._default_params_for_spec(spec)
+            res = self._session.begin_interactive_tool(spec.id, defaults)
+            if res.get("ok"):
+                self._show_tool_properties(spec, live_params=res.get("params", defaults))
+                self.refresh_all()
+                self.viewport.setFocus()
+                self._log(f"Interactive '{spec.label}': drag 3D handle or viewport • Enter=OK • Esc=Cancel")
+                return
+            self._show_tool_properties(spec)
+            self._log(res.get("message", f"Could not start {spec.label}"))
+            return
+
+        # 6. Immediate non-interactive modeling ops (Flip, Align, Triple, Make Poly, etc.)
+        self._show_tool_properties(spec)
+        self._refresh_tool_pipe_table()
         self._execute_tool_with_params(spec)
+
+    def _commit_interactive_tool(self, silent: bool = False) -> None:
+        if not self._session.is_interactive_tool_active():
+            return
+        res = self._session.commit_interactive_tool()
+        if not silent:
+            self._log(res.get("message", "Committed tool changes"))
+        self._set_gizmo_tool(self._current_gizmo_tool)
+        self.refresh_all()
+
+    def _cancel_interactive_tool(self) -> None:
+        if not self._session.is_interactive_tool_active():
+            return
+        res = self._session.cancel_interactive_tool()
+        self._log(res.get("message", "Cancelled tool"))
+        self._set_gizmo_tool(self._current_gizmo_tool)
+        self.refresh_all()
+
+    def _on_enter_pressed(self) -> None:
+        fw = QApplication.focusWidget()
+        if fw in (getattr(self, "_repl_input", None), getattr(self, "_item_filter", None)):
+            return
+        if self._session.is_interactive_tool_active():
+            self._commit_interactive_tool()
+
+    def _on_escape_pressed(self) -> None:
+        if self._session.is_interactive_tool_active():
+            self._cancel_interactive_tool()
+            return
+        self._clear_selection()
 
     def _execute_tool_with_params(self, spec: ModoToolSpec) -> None:
         params = self._collect_tool_params()
@@ -1613,20 +2104,88 @@ class MatCadMainWindow(QMainWindow):
             self.refresh_all()
 
     def _drop_active_tool(self) -> None:
+        if self._session.is_interactive_tool_active():
+            self._commit_interactive_tool(silent=False)
         self._set_gizmo_tool("none")
         self._log("Dropped active tool (Space)")
 
     def _switch_modo_layout(self, layout_id: str, tool_tab: str) -> None:
+        self._active_layout_id = layout_id
+        if layout_id in getattr(self, "_layout_btns", {}):
+            self._layout_btns[layout_id].setChecked(True)
         if tool_tab in self._rail_tab_index:
             idx = self._rail_tab_index[tool_tab]
             self._tool_pages.setCurrentIndex(idx)
             btn = self._rail_group.button(idx)
             if btn:
                 btn.setChecked(True)
-        if layout_id in ("shading", "render"):
-            self._right_top_tabs.setCurrentIndex(1)
-        else:
+
+        # Toggle dedicated layout panels cleanly
+        self._uv_pane.setVisible(layout_id == "uv")
+        self._paint_bar.setVisible(layout_id == "paint")
+        self._render_bar.setVisible(layout_id == "render")
+        self._animate_bar.setVisible(layout_id == "animate")
+
+        p0, p1, p2, p3 = self._viewport_panes
+        if layout_id == "model":
+            self._set_viewport_layout("single")
+            p0.set_shading("pbr", emit=False)
             self._right_top_tabs.setCurrentIndex(0)
+        elif layout_id == "topology":
+            self._set_viewport_layout("single")
+            p0.set_shading("shaded_wire", emit=False)
+            self._set_selection_mode("edge")
+            self._right_top_tabs.setCurrentIndex(0)
+        elif layout_id == "uv":
+            self._set_viewport_layout("single")
+            p0.canvas.set_compact_hud(True)
+            p0.set_shading("shaded_wire", emit=False)
+            uvs = self._session.get_active_mesh_uvs()
+            edges = uvs.get("edges", [])
+            has_nonzero = any(
+                abs(seg[0][0]) > 1e-4 or abs(seg[0][1]) > 1e-4 or abs(seg[1][0]) > 1e-4 or abs(seg[1][1]) > 1e-4
+                for seg in edges
+            )
+            if edges and not has_nonzero:
+                self._session.project_active_mesh_uvs("box")
+            self._uv_pane.refresh_uvs()
+            self._center_vp_row.setSizes([520, 420])
+            self._right_top_tabs.setCurrentIndex(0)
+        elif layout_id == "paint":
+            self._set_viewport_layout("single")
+            p0.set_shading("pbr", emit=False)
+            self._right_top_tabs.setCurrentIndex(1)
+        elif layout_id == "shading":
+            self._set_viewport_layout("dual")
+            p0.set_shading("pbr", emit=False)
+            p1.set_view("perspective", emit=False)
+            p1.set_shading("clay", emit=False)
+            self._right_top_tabs.setCurrentIndex(1)
+        elif layout_id == "setup":
+            self._set_viewport_layout("quad")
+            p0.set_shading("shaded_wire", emit=False)
+            self._right_top_tabs.setCurrentIndex(0)
+            self._right_bot_tabs.setCurrentIndex(1)  # Tool Pipe
+        elif layout_id == "animate":
+            self._set_viewport_layout("dual")
+            p0.set_shading("pbr", emit=False)
+            p1.set_view("front", emit=False)
+            p1.set_shading("shaded_wire", emit=False)
+            self._right_top_tabs.setCurrentIndex(0)
+        elif layout_id == "render":
+            self._set_viewport_layout("single")
+            p0.set_shading("pbr", emit=False)
+            self._render_bar.sync_settings(self._settings.exposure, self._settings.edge_antialiasing)
+            self._right_top_tabs.setCurrentIndex(1)
+        elif layout_id == "layout":
+            self._set_viewport_layout("quad")
+            p0.set_shading("pbr", emit=False)
+            p1.set_view("top", emit=False)
+            p2.set_view("front", emit=False)
+            p3.set_view("right", emit=False)
+            self._right_top_tabs.setCurrentIndex(0)
+
+        self.request_render_all()
         self._log(f"Workspace layout: {layout_id.capitalize()}")
 
     def refresh_all(self) -> None:
@@ -1636,6 +2195,10 @@ class MatCadMainWindow(QMainWindow):
         self._refresh_lists_tab()
         self._refresh_tool_pipe_table()
         self._update_sel_labels()
+        if hasattr(self, "_uv_pane") and self._uv_pane.isVisible():
+            self._uv_pane.refresh_uvs()
+        if hasattr(self, "_animate_bar") and self._animate_bar.isVisible():
+            self._animate_bar._refresh_ruler()
         self.request_render_all()
 
     def _log(self, msg: str) -> None:
@@ -1681,11 +2244,6 @@ class MatCadMainWindow(QMainWindow):
 
     def _load_preset(self, preset_id: str) -> None:
         self._session.load_preset(preset_id)
-        idx = self._preset_combo.findData(preset_id)
-        if idx >= 0:
-            self._preset_combo.blockSignals(True)
-            self._preset_combo.setCurrentIndex(idx)
-            self._preset_combo.blockSignals(False)
         for pane in self._viewport_panes:
             pane.set_view(self._session.get_pane_view(pane.pane_id), emit=False)
             pane.set_shading(self._session.get_pane_shading(pane.pane_id), emit=False)
@@ -1752,13 +2310,11 @@ class MatCadMainWindow(QMainWindow):
         self._session.set_symmetry(key)
         self._refresh_tool_pipe_table()
 
-    def _on_snap_toggled(self, on: bool) -> None:
-        if on:
-            self._session.set_snapping("grid", 0.25)
-            self._current_snap = "Grid (0.25m)"
-        else:
-            self._session.set_snapping("off", 0.25)
-            self._current_snap = "Off"
+    def _on_snap_changed(self, idx: int) -> None:
+        key = str(self._snap_combo.itemData(idx) or "off")
+        label = self._snap_combo.itemText(idx) or "Off"
+        self._session.set_snapping(key, 0.25)
+        self._current_snap = label
         self._refresh_tool_pipe_table()
         self._log(f"Snapping: {self._current_snap}")
 
@@ -1767,11 +2323,15 @@ class MatCadMainWindow(QMainWindow):
         if name not in TOOL_PIPE_PRESETS:
             return
         ac, fo, sym, snap = TOOL_PIPE_PRESETS[name]
-        for combo, val in [(self._ac_combo, ac), (self._falloff_combo, fo), (self._sym_combo, sym)]:
+        for combo, val in [
+            (self._ac_combo, ac),
+            (self._falloff_combo, fo),
+            (self._sym_combo, sym),
+            (self._snap_combo, snap),
+        ]:
             i = combo.findData(val)
             if i >= 0:
                 combo.setCurrentIndex(i)
-        self._btn_snap.setChecked(snap != "off")
         self._log(f"Loaded Tool Pipe Preset: {name}")
 
     def _clear_selection(self) -> None:

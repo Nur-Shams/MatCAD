@@ -25,6 +25,12 @@ struct alignas(16) FrameUniforms {
     std::array<float, 4> grid_params_0{0.25f, 1.0f, 10.0f, 10.0f};
     // Grid parameters: (infinite_flag, fade_distance, opacity, show_axes)
     std::array<float, 4> grid_params_1{0.0f, 140.0f, 0.90f, 1.0f};
+    // Shading color RGB + override strength (1.0 when overriding PBR albedo)
+    std::array<float, 4> shading_color_override{0.54f, 0.51f, 0.48f, 0.0f};
+    // Wireframe color RGB + selection tint boost
+    std::array<float, 4> wire_sel_color{0.10f, 0.12f, 0.16f, 1.0f};
+    // Selection highlight color RGB + item-mode rim factor
+    std::array<float, 4> selection_color{0.36f, 0.72f, 1.0f, 1.0f};
 };
 
 struct alignas(16) MaterialUniforms {
@@ -35,7 +41,20 @@ struct alignas(16) MaterialUniforms {
 
 struct alignas(16) TonemapParams {
     float encode_srgb = 1.0f;
-    float pad[3] = {0.0f, 0.0f, 0.0f};
+    float aa_enabled = 1.0f;
+    float inv_width = 1.0f / 1280.0f;
+    float inv_height = 1.0f / 720.0f;
+};
+
+struct ViewportDisplaySettings {
+    float vertex_point_size = 6.0f;
+    float edge_thickness = 1.6f;
+    bool edge_antialiasing = true;
+    bool override_shading_color = false;
+    std::array<float, 3> shading_color{0.54f, 0.51f, 0.48f};
+    std::array<float, 3> wire_color{0.10f, 0.12f, 0.16f};
+    std::array<float, 3> vertex_color{0.36f, 0.41f, 0.47f};
+    std::array<float, 3> selection_color{0.36f, 0.72f, 1.00f};
 };
 
 struct GpuVertex {
@@ -97,6 +116,9 @@ struct RenderGraphConfig {
     bool show_falloff_heatmap = false;
     float exposure = 1.0f;
     GridSettings grid{};
+    ViewportDisplaySettings display{};
+    std::vector<InstanceId> selected_instances;
+    bool item_mode_active = true;
     // Linear HDR viewport background clear color (driven by Viewport Theme in Preferences)
     std::array<float, 4> bg_color{0.032f, 0.036f, 0.044f, 1.0f};
 };

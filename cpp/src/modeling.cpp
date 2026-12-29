@@ -349,18 +349,43 @@ HalfEdgeMesh make_pen_quad_strip(const std::vector<Vec3>& points, float width) {
 // Core Modeling: Extrude, Edge Extend, Thicken, Inset, Bevel (Iters 12-14)
 // =========================================================================
 
+namespace {
+
+Vec3 compute_miter_offset(const Vec3& p_prev, const Vec3& p, const Vec3& p_next, const Vec3& face_n, float dist) {
+    Vec3 e1 = (p - p_prev);
+    Vec3 e2 = (p_next - p);
+    float l1 = e1.length();
+    float l2 = e2.length();
+    if (l1 < 1.0e-5f || l2 < 1.0e-5f) return Vec3::zero();
+    e1 = e1 / l1;
+    e2 = e2 / l2;
+    // Inward edge normals on CCW face
+    Vec3 n1 = face_n.cross(e1).normalized();
+    Vec3 n2 = face_n.cross(e2).normalized();
+    Vec3 bis = n1 + n2;
+    float blen = bis.length();
+    if (blen < 1.0e-4f) return n1 * dist;
+    bis = bis / blen;
+    float denom = std::max(bis.dot(n1), 0.35f);
+    float miter_len = std::clamp(dist / denom, -std::min(l1, l2) * 0.48f, std::min(l1, l2) * 0.48f);
+    return bis * miter_len;
+}
+
+} // namespace
+
 ModelingResult op_bevel_polygons(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, float shift, float inset, bool group_polys) {
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float shift, float inset,
+    bool group_polys, uint32_t segments) {
     ExtractedMesh em = extract_mesh(mesh);
     auto sel_f = selected_face_indices(em, sel);
     if (sel_f.empty()) return {false, mesh, "No polygons to bevel/extrude"};
 
+    uint32_t segs = std::clamp(segments, 1u, 6u);
     std::vector<Vec3> pos = em.positions;
     std::vector<std::vector<size_t>> out_faces;
-    out_faces.reserve(em.faces.size() + sel_f.size() * 5);
+    out_faces.reserve(em.faces.size() + sel_f.size() * 6 * segs);
 
     if (!group_polys) {
-        // Per-polygon independent extrude/inset/bevel
         for (size_t fi = 0; fi < em.faces.size(); ++fi) {
             const auto& f = em.faces[fi];
             if (!sel_f.count(fi)) {
@@ -369,27 +394,53 @@ ModelingResult op_bevel_polygons(
             }
             Vec3 n = poly_normal(em.positions, f);
             Vec3 c = poly_centroid(em.positions, f);
-            float avg_r = 0.0f;
-            for (size_t v : f) avg_r += em.positions[v].distance(c);
-            avg_r = std::max(avg_r / static_cast<float>(f.size()), 1.0e-4f);
-            float t_in = std::clamp(inset / avg_r, 0.0f, 0.92f);
-
-            std::vector<size_t> top;
-            top.reserve(f.size());
-            for (size_t v : f) {
-                Vec3 p = em.positions[v];
-                Vec3 np = p + (c - p) * t_in + n * shift;
-                top.push_back(pos.size());
-                pos.push_back(np);
-            }
+            std::vector<Vec3> target_pts(f.size());
             for (size_t i = 0; i < f.size(); ++i) {
-                size_t j = (i + 1) % f.size();
-                out_faces.push_back({f[i], f[j], top[j], top[i]});
+                size_t vp = f[(i + f.size() - 1) % f.size()];
+                size_t v = f[i];
+                size_t vn = f[(i + 1) % f.size()];
+                Vec3 p = em.positions[v];
+                Vec3 off = (std::abs(inset) > 1.0e-5f)
+                               ? compute_miter_offset(em.positions[vp], p, em.positions[vn], n, inset)
+                               : Vec3::zero();
+                // Clamp against centroid overshoot on thin faces
+                Vec3 candidate = p + off;
+                Vec3 to_c = c - p;
+                if (to_c.length_squared() > 1.0e-6f && inset > 0.0f) {
+                    float proj = off.dot(to_c.normalized());
+                    if (proj > to_c.length() * 0.92f) {
+                        candidate = p + to_c * 0.92f;
+                    }
+                }
+                target_pts[i] = candidate + n * shift;
             }
-            out_faces.push_back(std::move(top));
+
+            std::vector<size_t> prev_ring = f;
+            for (uint32_t s = 1; s <= segs; ++s) {
+                float t = static_cast<float>(s) / static_cast<float>(segs);
+                // Smooth convex profile when multi-segment
+                float t_in = (segs > 1) ? std::sin(t * kPi * 0.5f) : t;
+                float t_sh = (segs > 1) ? (1.0f - std::cos(t * kPi * 0.5f)) : t;
+                std::vector<size_t> ring;
+                ring.reserve(f.size());
+                for (size_t i = 0; i < f.size(); ++i) {
+                    Vec3 p0 = em.positions[f[i]];
+                    Vec3 pt = target_pts[i];
+                    Vec3 horiz = (pt - n * shift) - p0;
+                    Vec3 np = p0 + horiz * t_in + n * (shift * t_sh);
+                    ring.push_back(pos.size());
+                    pos.push_back(np);
+                }
+                for (size_t i = 0; i < f.size(); ++i) {
+                    size_t j = (i + 1) % f.size();
+                    out_faces.push_back({prev_ring[i], prev_ring[j], ring[j], ring[i]});
+                }
+                prev_ring = std::move(ring);
+            }
+            out_faces.push_back(std::move(prev_ring));
         }
     } else {
-        // Grouped polygon region bevel/extrude: extrude boundary edges of selected region
+        // Grouped polygon region bevel/extrude: compute mitered boundary edge-bisector offsets
         std::unordered_map<uint64_t, size_t> dir_counts;
         for (size_t fi : sel_f) {
             const auto& f = em.faces[fi];
@@ -397,33 +448,64 @@ ModelingResult op_bevel_polygons(
                 dir_counts[dir_edge_key(f[i], f[(i + 1) % f.size()])]++;
             }
         }
-        // Compute per-vertex average normal & region centroid for grouped shift + inset
         std::unordered_map<size_t, Vec3> vert_norm;
+        std::unordered_map<size_t, std::vector<std::pair<size_t, size_t>>> boundary_edges_at;
+        std::unordered_set<size_t> region_verts;
         Vec3 region_center = Vec3::zero();
-        size_t region_vcount = 0;
         for (size_t fi : sel_f) {
-            Vec3 fn = poly_normal(em.positions, em.faces[fi]);
-            for (size_t v : em.faces[fi]) {
-                vert_norm[v] += fn;
+            const auto& f = em.faces[fi];
+            Vec3 fn = poly_normal(em.positions, f);
+            for (size_t i = 0; i < f.size(); ++i) {
+                size_t a = f[i], b = f[(i + 1) % f.size()];
+                vert_norm[a] += fn;
+                region_verts.insert(a);
+                if (!dir_counts.count(dir_edge_key(b, a))) {
+                    boundary_edges_at[a].emplace_back(a, b);
+                    boundary_edges_at[b].emplace_back(a, b);
+                }
             }
         }
-        for (const auto& [v, _] : vert_norm) {
-            region_center += em.positions[v];
-            ++region_vcount;
-        }
-        if (region_vcount > 0) region_center = region_center / static_cast<float>(region_vcount);
-        float avg_r = 0.0f;
-        for (const auto& [v, _] : vert_norm) avg_r += em.positions[v].distance(region_center);
-        avg_r = std::max(avg_r / std::max<float>(static_cast<float>(region_vcount), 1.0f), 1.0e-4f);
-        float t_in = std::clamp(inset / avg_r, 0.0f, 0.92f);
+        for (size_t v : region_verts) region_center += em.positions[v];
+        if (!region_verts.empty()) region_center = region_center / static_cast<float>(region_verts.size());
 
-        std::unordered_map<size_t, size_t> v_dup;
-        for (const auto& [v, nsum] : vert_norm) {
-            Vec3 n = nsum.normalized();
+        std::unordered_map<size_t, Vec3> vert_horiz;
+        std::unordered_map<size_t, Vec3> vert_n_unit;
+        for (size_t v : region_verts) {
+            Vec3 n = vert_norm[v].normalized();
+            if (n.length_squared() < 0.25f) n = Vec3::unit_y();
+            vert_n_unit[v] = n;
             Vec3 p = em.positions[v];
-            Vec3 np = p + (region_center - p) * t_in + n * shift;
-            v_dup[v] = pos.size();
-            pos.push_back(np);
+            Vec3 horiz = Vec3::zero();
+            if (std::abs(inset) > 1.0e-5f) {
+                auto bit = boundary_edges_at.find(v);
+                if (bit != boundary_edges_at.end() && bit->second.size() == 2) {
+                    auto [a0, b0] = bit->second[0];
+                    auto [a1, b1] = bit->second[1];
+                    // Identify incoming (prev -> v) and outgoing (v -> next)
+                    size_t v_prev = (b0 == v) ? a0 : a1;
+                    size_t v_next = (a0 == v) ? b0 : b1;
+                    horiz = compute_miter_offset(em.positions[v_prev], p, em.positions[v_next], n, inset);
+                } else if (!region_verts.empty()) {
+                    Vec3 to_c = region_center - p;
+                    to_c = to_c - n * to_c.dot(n);
+                    float len = to_c.length();
+                    if (len > 1.0e-4f) horiz = (to_c / len) * std::min(inset, len * 0.85f);
+                }
+            }
+            vert_horiz[v] = horiz;
+        }
+
+        // Build per-segment duplicated vertices
+        std::vector<std::unordered_map<size_t, size_t>> seg_dups(segs);
+        for (uint32_t s = 1; s <= segs; ++s) {
+            float t = static_cast<float>(s) / static_cast<float>(segs);
+            float t_in = (segs > 1) ? std::sin(t * kPi * 0.5f) : t;
+            float t_sh = (segs > 1) ? (1.0f - std::cos(t * kPi * 0.5f)) : t;
+            for (size_t v : region_verts) {
+                Vec3 np = em.positions[v] + vert_horiz[v] * t_in + vert_n_unit[v] * (shift * t_sh);
+                seg_dups[s - 1][v] = pos.size();
+                pos.push_back(np);
+            }
         }
 
         for (size_t fi = 0; fi < em.faces.size(); ++fi) {
@@ -434,34 +516,40 @@ ModelingResult op_bevel_polygons(
             }
             std::vector<size_t> top;
             top.reserve(f.size());
-            for (size_t v : f) top.push_back(v_dup[v]);
+            for (size_t v : f) top.push_back(seg_dups.back()[v]);
             out_faces.push_back(std::move(top));
 
-            // Add side quads only on boundary edges of the selected region
             for (size_t i = 0; i < f.size(); ++i) {
                 size_t a = f[i];
                 size_t b = f[(i + 1) % f.size()];
                 if (!dir_counts.count(dir_edge_key(b, a))) {
-                    out_faces.push_back({a, b, v_dup[b], v_dup[a]});
+                    size_t pa = a, pb = b;
+                    for (uint32_t s = 0; s < segs; ++s) {
+                        size_t na = seg_dups[s][a];
+                        size_t nb = seg_dups[s][b];
+                        out_faces.push_back({pa, pb, nb, na});
+                        pa = na;
+                        pb = nb;
+                    }
                 }
             }
         }
     }
 
     return {true, build_mesh_compact(pos, out_faces, &em.creases),
-            "Poly Bevel/Extrude (" + std::to_string(sel_f.size()) + " faces)"};
+            "Poly Bevel/Extrude (" + std::to_string(sel_f.size()) + " faces, segs=" + std::to_string(segs) + ")"};
 }
 
 ModelingResult op_extrude_polygons(
     const HalfEdgeMesh& mesh, const MeshSelection& sel, float shift, bool group_polys) {
-    auto res = op_bevel_polygons(mesh, sel, shift, 0.0f, group_polys);
+    auto res = op_bevel_polygons(mesh, sel, shift, 0.0f, group_polys, 1);
     res.summary = "Extrude Polygons (shift=" + std::to_string(shift) + ")";
     return res;
 }
 
 ModelingResult op_inset_polygons(
     const HalfEdgeMesh& mesh, const MeshSelection& sel, float inset, bool group_polys) {
-    auto res = op_bevel_polygons(mesh, sel, 0.0f, std::max(inset, 0.002f), group_polys);
+    auto res = op_bevel_polygons(mesh, sel, 0.0f, std::max(inset, 0.002f), group_polys, 1);
     res.summary = "Inset Polygons (inset=" + std::to_string(inset) + ")";
     return res;
 }
@@ -537,7 +625,7 @@ ModelingResult op_thicken(const HalfEdgeMesh& mesh, float thickness) {
 }
 
 ModelingResult op_bevel_edges(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, float width, uint32_t segments) {
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float width, uint32_t segments, float profile) {
     ExtractedMesh em = extract_mesh(mesh);
     auto ek = selected_edge_keys(mesh, em, sel);
     if (ek.empty()) {
@@ -548,6 +636,7 @@ ModelingResult op_bevel_edges(
     }
     float w = std::clamp(width, 0.005f, 0.45f);
     uint32_t segs = std::clamp(segments, 1u, 6u);
+    float prof = std::clamp(profile, 0.0f, 1.0f);
 
     // Track per-(face, vertex) inset corners so every face shrinks cleanly away from beveled edges
     std::vector<Vec3> pos;
@@ -615,7 +704,10 @@ ModelingResult op_bevel_edges(
         out_faces.push_back(std::move(nf));
     }
 
-    // Stitch beveled edge strips (with optional multi-segment rounding!)
+    // Track intermediate arc vertices per original touched vertex for watertight corner caps!
+    std::unordered_map<size_t, std::vector<size_t>> v_extra_cap_verts;
+
+    // Stitch beveled edge strips (with profile: 0.0=concave, 0.5=round, 1.0=sharp/flat chamfer)
     for (uint64_t k : ek) {
         auto it = e_faces.find(k);
         if (it == e_faces.end() || it->second.size() != 2) continue;
@@ -623,7 +715,6 @@ ModelingResult op_bevel_edges(
         size_t f1 = it->second[1];
         size_t a = static_cast<size_t>(k >> 32);
         size_t b = static_cast<size_t>(k & 0xffffffffu);
-        // Ensure (a -> b) matches f0's winding
         const auto& poly0 = em.faces[f0];
         bool f0_ab = false;
         for (size_t i = 0; i < poly0.size(); ++i) {
@@ -645,18 +736,35 @@ ModelingResult op_bevel_edges(
             Vec3 pb = em.positions[b];
             Vec3 pa0 = pos[a0], pa1 = pos[a1];
             Vec3 pb0 = pos[b0], pb1 = pos[b1];
+            Vec3 mid_a = (pa0 + pa1) * 0.5f;
+            Vec3 mid_b = (pb0 + pb1) * 0.5f;
+            // Profile maps 0.0 -> concave inward, 0.5 -> convex Bezier at sharp edge, 1.0 -> flat chord
+            Vec3 ctrl_a, ctrl_b;
+            if (prof <= 0.5f) {
+                float s = prof * 2.0f; // 0 -> concave, 1 -> round
+                ctrl_a = (mid_a * 2.0f - pa) * (1.0f - s) + pa * s;
+                ctrl_b = (mid_b * 2.0f - pb) * (1.0f - s) + pb * s;
+            } else {
+                float s = (prof - 0.5f) * 2.0f; // 0 -> round, 1 -> flat
+                ctrl_a = pa * (1.0f - s) + mid_a * s;
+                ctrl_b = pb * (1.0f - s) + mid_b * s;
+            }
+
             std::vector<size_t> strip_a = {a0};
             std::vector<size_t> strip_b = {b0};
             for (uint32_t s = 1; s < segs; ++s) {
                 float t = static_cast<float>(s) / static_cast<float>(segs);
                 float u = 1.0f - t;
-                // Quadratic Bezier arc anchored at original sharp edge (pa, pb)
-                Vec3 qa = pa0 * (u * u) + pa * (2.0f * u * t) + pa1 * (t * t);
-                Vec3 qb = pb0 * (u * u) + pb * (2.0f * u * t) + pb1 * (t * t);
-                strip_a.push_back(pos.size());
+                Vec3 qa = pa0 * (u * u) + ctrl_a * (2.0f * u * t) + pa1 * (t * t);
+                Vec3 qb = pb0 * (u * u) + ctrl_b * (2.0f * u * t) + pb1 * (t * t);
+                size_t id_a = pos.size();
                 pos.push_back(qa);
-                strip_b.push_back(pos.size());
+                size_t id_b = pos.size();
                 pos.push_back(qb);
+                strip_a.push_back(id_a);
+                strip_b.push_back(id_b);
+                v_extra_cap_verts[a].push_back(id_a);
+                v_extra_cap_verts[b].push_back(id_b);
             }
             strip_a.push_back(a1);
             strip_b.push_back(b1);
@@ -666,7 +774,7 @@ ModelingResult op_bevel_edges(
         }
     }
 
-    // Add corner vertex caps where 3+ faces meet at a beveled vertex
+    // Add watertight corner vertex caps stitching ALL corner + intermediate arc vertices!
     std::unordered_map<size_t, std::vector<size_t>> v_faces;
     for (size_t fi = 0; fi < em.faces.size(); ++fi) {
         for (size_t v : em.faces[fi]) v_faces[v].push_back(fi);
@@ -674,12 +782,20 @@ ModelingResult op_bevel_edges(
     auto vn_orig = compute_vertex_normals(em.positions, em.faces);
     for (size_t v : touched_verts) {
         std::vector<size_t> ring;
+        std::unordered_set<size_t> seen;
         for (size_t fi : v_faces[v]) {
             auto cit = corner_vid.find({fi, v});
-            if (cit != corner_vid.end()) ring.push_back(cit->second);
+            if (cit != corner_vid.end() && seen.insert(cit->second).second) {
+                ring.push_back(cit->second);
+            }
+        }
+        auto eit = v_extra_cap_verts.find(v);
+        if (eit != v_extra_cap_verts.end()) {
+            for (size_t eid : eit->second) {
+                if (seen.insert(eid).second) ring.push_back(eid);
+            }
         }
         if (ring.size() < 3) continue;
-        // Sort corner vertices radially around vertex normal
         Vec3 n = vn_orig[v];
         Vec3 ref = (std::abs(n.y) < 0.9f) ? Vec3::unit_y() : Vec3::unit_x();
         Vec3 tx = ref.cross(n).normalized();
@@ -767,11 +883,11 @@ ModelingResult op_bevel_vertices(const HalfEdgeMesh& mesh, const MeshSelection& 
 // =========================================================================
 
 ModelingResult op_loop_slice(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, uint32_t count, float pinch) {
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, uint32_t count, float pinch, float slide_offset) {
     uint32_t cuts = std::clamp(count, 1u, 12u);
+    float slide = std::clamp(slide_offset, -0.46f, 0.46f);
     ExtractedMesh em = extract_mesh(mesh);
 
-    // Expand selected edges into an edge ring across quads
     MeshSelection ring_sel = sel;
     if (ring_sel.edges.empty()) {
         if (!mesh.edges.empty()) ring_sel.edges.insert(mesh.edges.keys()[0]);
@@ -780,15 +896,65 @@ ModelingResult op_loop_slice(
     auto ring_edges = selected_edge_keys(mesh, em, ring_sel);
     if (ring_edges.empty()) return {false, mesh, "No quad edge ring found for Loop Slice"};
 
+    // BFS across quads sharing ring edges to assign a consistent canonical direction (u -> v)
+    std::unordered_map<uint64_t, std::pair<size_t, size_t>> edge_dir;
+    std::unordered_map<uint64_t, std::vector<size_t>> e_quads;
+    for (size_t fi = 0; fi < em.faces.size(); ++fi) {
+        const auto& f = em.faces[fi];
+        if (f.size() != 4) continue;
+        for (size_t i = 0; i < 4; ++i) {
+            uint64_t k = edge_key(f[i], f[(i + 1) % 4]);
+            if (ring_edges.count(k)) e_quads[k].push_back(fi);
+        }
+    }
+    if (!ring_edges.empty()) {
+        uint64_t seed = *ring_edges.begin();
+        size_t sa = static_cast<size_t>(seed >> 32);
+        size_t sb = static_cast<size_t>(seed & 0xffffffffu);
+        edge_dir[seed] = {sa, sb};
+        std::queue<uint64_t> q;
+        q.push(seed);
+        while (!q.empty()) {
+            uint64_t cur = q.front(); q.pop();
+            auto [ca, cb] = edge_dir[cur];
+            for (size_t fi : e_quads[cur]) {
+                const auto& f = em.faces[fi];
+                for (int pair_i = 0; pair_i < 2; ++pair_i) {
+                    size_t i0 = (pair_i == 0) ? 0 : 1;
+                    size_t i1 = (pair_i == 0) ? 1 : 2;
+                    size_t i2 = (pair_i == 0) ? 2 : 3;
+                    size_t i3 = (pair_i == 0) ? 3 : 0;
+                    uint64_t kA = edge_key(f[i0], f[i1]);
+                    uint64_t kB = edge_key(f[i3], f[i2]);
+                    if (kA == cur && ring_edges.count(kB) && !edge_dir.count(kB)) {
+                        bool same = (f[i0] == ca && f[i1] == cb);
+                        edge_dir[kB] = same ? std::pair<size_t, size_t>{f[i3], f[i2]}
+                                            : std::pair<size_t, size_t>{f[i2], f[i3]};
+                        q.push(kB);
+                    } else if (kB == cur && ring_edges.count(kA) && !edge_dir.count(kA)) {
+                        bool same = (f[i3] == ca && f[i2] == cb);
+                        edge_dir[kA] = same ? std::pair<size_t, size_t>{f[i0], f[i1]}
+                                            : std::pair<size_t, size_t>{f[i1], f[i0]};
+                        q.push(kA);
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<Vec3> pos = em.positions;
-    // Map directed ring edge (a, b) -> list of cut vertex indices along a->b
     std::unordered_map<uint64_t, std::vector<size_t>> cuts_on_edge;
     auto get_edge_cuts = [&](size_t a, size_t b) -> std::vector<size_t> {
         uint64_t k = edge_key(a, b);
-        bool reversed = (a > b);
+        size_t lo = std::min(a, b), hi = std::max(a, b);
+        auto dit = edge_dir.find(k);
+        if (dit != edge_dir.end()) {
+            lo = dit->second.first;
+            hi = dit->second.second;
+        }
+        bool reversed = (a != lo || b != hi);
         auto it = cuts_on_edge.find(k);
         if (it == cuts_on_edge.end()) {
-            size_t lo = std::min(a, b), hi = std::max(a, b);
             std::vector<size_t> ids;
             ids.reserve(cuts);
             for (uint32_t i = 1; i <= cuts; ++i) {
@@ -796,6 +962,7 @@ ModelingResult op_loop_slice(
                 if (cuts >= 2 && std::abs(pinch) > 1.0e-4f) {
                     t = 0.5f + (t - 0.5f) * std::clamp(1.0f - pinch * 0.8f, 0.1f, 1.8f);
                 }
+                t = std::clamp(t + slide, 0.02f, 0.98f);
                 ids.push_back(pos.size());
                 pos.push_back(em.positions[lo] * (1.0f - t) + em.positions[hi] * t);
             }
@@ -842,7 +1009,6 @@ ModelingResult op_loop_slice(
                 continue;
             }
         }
-        // Non-quad or single-edge intersection: insert split vertices cleanly on ring edges
         std::vector<size_t> nf;
         for (size_t i = 0; i < f.size(); ++i) {
             size_t a = f[i], b = f[(i + 1) % f.size()];
@@ -859,7 +1025,7 @@ ModelingResult op_loop_slice(
             "Loop Slice (" + std::to_string(cuts) + " cuts)"};
 }
 
-ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane) {
+ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane, int clear_side, bool fill_cap) {
     ExtractedMesh em = extract_mesh(mesh);
     Vec3 n = plane.normal.normalized();
     if (n.length_squared() < 0.5f) n = Vec3::unit_y();
@@ -871,6 +1037,7 @@ ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane) {
     }
 
     std::unordered_map<uint64_t, size_t> edge_hit;
+    std::unordered_set<size_t> cap_vert_set;
     auto intersect_edge = [&](size_t a, size_t b) -> size_t {
         uint64_t k = edge_key(a, b);
         auto it = edge_hit.find(k);
@@ -880,6 +1047,7 @@ ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane) {
         size_t nid = pos.size();
         pos.push_back(pos[a] * (1.0f - t) + pos[b] * t);
         edge_hit[k] = nid;
+        cap_vert_set.insert(nid);
         return nid;
     };
 
@@ -894,6 +1062,8 @@ ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane) {
             if (dist[v] < -kEps) has_neg = true;
         }
         if (!has_pos || !has_neg) {
+            if (clear_side == 1 && !has_neg) continue; // clear positive side
+            if (clear_side == 2 && !has_pos) continue; // clear negative side
             out_faces.push_back(f);
             continue;
         }
@@ -903,18 +1073,37 @@ ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane) {
             float da = dist[a], db = dist[b];
             if (da >= -kEps) pos_poly.push_back(a);
             if (da <= kEps) neg_poly.push_back(a);
+            if (std::abs(da) <= kEps) cap_vert_set.insert(a);
             if ((da > kEps && db < -kEps) || (da < -kEps && db > kEps)) {
                 size_t mid = intersect_edge(a, b);
                 pos_poly.push_back(mid);
                 neg_poly.push_back(mid);
             }
         }
-        if (pos_poly.size() >= 3) out_faces.push_back(std::move(pos_poly));
-        if (neg_poly.size() >= 3) out_faces.push_back(std::move(neg_poly));
+        if (clear_side != 1 && pos_poly.size() >= 3) out_faces.push_back(std::move(pos_poly));
+        if (clear_side != 2 && neg_poly.size() >= 3) out_faces.push_back(std::move(neg_poly));
         ++split_count;
     }
 
-    if (split_count == 0) return {false, mesh, "Planar Slice did not intersect geometry"};
+    if (split_count == 0 && clear_side == 0) {
+        return {false, mesh, "Planar Slice did not intersect geometry"};
+    }
+    if (fill_cap && clear_side != 0 && cap_vert_set.size() >= 3) {
+        std::vector<size_t> cap(cap_vert_set.begin(), cap_vert_set.end());
+        Vec3 cap_n = (clear_side == 1) ? n : -n;
+        Vec3 ref = (std::abs(cap_n.y) < 0.9f) ? Vec3::unit_y() : Vec3::unit_x();
+        Vec3 tx = ref.cross(cap_n).normalized();
+        Vec3 ty = cap_n.cross(tx).normalized();
+        Vec3 c = Vec3::zero();
+        for (size_t id : cap) c += pos[id];
+        c = c / static_cast<float>(cap.size());
+        std::sort(cap.begin(), cap.end(), [&](size_t i1, size_t i2) {
+            Vec3 d1 = pos[i1] - c, d2 = pos[i2] - c;
+            return std::atan2(d1.dot(ty), d1.dot(tx)) < std::atan2(d2.dot(ty), d2.dot(tx));
+        });
+        out_faces.push_back(std::move(cap));
+    }
+    if (out_faces.empty()) return {false, mesh, "Bisect cleared entire mesh"};
     return {true, build_mesh_compact(pos, out_faces, &em.creases),
             "Planar Slice (" + std::to_string(split_count) + " polygons split)"};
 }
@@ -999,33 +1188,89 @@ ModelingResult op_edge_slide(const HalfEdgeMesh& mesh, const MeshSelection& sel,
     ExtractedMesh em = extract_mesh(mesh);
     auto ek = selected_edge_keys(mesh, em, sel);
     if (ek.empty()) return {false, mesh, "Select edges for Edge Slide"};
-    float f = std::clamp(factor, -0.48f, 0.48f);
+    float f = std::clamp(factor, -0.95f, 0.95f);
 
     std::unordered_set<size_t> sel_v;
     for (uint64_t k : ek) {
         sel_v.insert(static_cast<size_t>(k >> 32));
         sel_v.insert(static_cast<size_t>(k & 0xffffffffu));
     }
-    std::unordered_map<size_t, std::vector<size_t>> transverse_nbs;
+
+    // Assign each vertex a consistent slide direction using face-consistent side classification
+    std::unordered_map<size_t, std::vector<size_t>> pos_nbs, neg_nbs;
+    // Reference loop tangent per selected edge computed from first face containing it
+    std::unordered_map<size_t, Vec3> ref_dir;
     for (const auto& face : em.faces) {
+        Vec3 fn = poly_normal(em.positions, face);
+        // Find if this face contains a selected edge
+        int sel_ei = -1;
         for (size_t i = 0; i < face.size(); ++i) {
-            size_t a = face[i], b = face[(i + 1) % face.size()];
-            if (ek.count(edge_key(a, b))) continue;
-            if (sel_v.count(a) && !sel_v.count(b)) transverse_nbs[a].push_back(b);
-            if (sel_v.count(b) && !sel_v.count(a)) transverse_nbs[b].push_back(a);
+            if (ek.count(edge_key(face[i], face[(i + 1) % face.size()]))) {
+                sel_ei = static_cast<int>(i);
+                break;
+            }
+        }
+        if (sel_ei < 0) continue;
+        size_t a = face[static_cast<size_t>(sel_ei)];
+        size_t b = face[(static_cast<size_t>(sel_ei) + 1) % face.size()];
+        Vec3 fc = poly_centroid(em.positions, face);
+        Vec3 emid = (em.positions[a] + em.positions[b]) * 0.5f;
+        Vec3 side_vec = (fc - emid).normalized();
+        if (side_vec.length_squared() < 0.1f) side_vec = fn.cross(em.positions[b] - em.positions[a]).normalized();
+
+        for (size_t i = 0; i < face.size(); ++i) {
+            size_t u = face[i], v = face[(i + 1) % face.size()];
+            if (ek.count(edge_key(u, v))) continue;
+            size_t sv = 0, nb = 0;
+            if (sel_v.count(u) && !sel_v.count(v)) { sv = u; nb = v; }
+            else if (sel_v.count(v) && !sel_v.count(u)) { sv = v; nb = u; }
+            else continue;
+            Vec3 d = (em.positions[nb] - em.positions[sv]).normalized();
+            if (!ref_dir.count(sv)) {
+                ref_dir[sv] = side_vec;
+                pos_nbs[sv].push_back(nb);
+            } else {
+                if (d.dot(ref_dir[sv]) >= 0.0f) pos_nbs[sv].push_back(nb);
+                else neg_nbs[sv].push_back(nb);
+            }
         }
     }
+
+    // Harmonize ref_dir globally across connected selected vertices so the loop never zigzags
+    std::unordered_map<size_t, int> flip_sign;
+    std::unordered_map<size_t, std::vector<size_t>> sel_adj;
+    for (uint64_t k : ek) {
+        size_t a = static_cast<size_t>(k >> 32), b = static_cast<size_t>(k & 0xffffffffu);
+        sel_adj[a].push_back(b);
+        sel_adj[b].push_back(a);
+    }
+    for (size_t seed : sel_v) {
+        if (flip_sign.count(seed) || !ref_dir.count(seed)) continue;
+        flip_sign[seed] = 1;
+        std::queue<size_t> q;
+        q.push(seed);
+        while (!q.empty()) {
+            size_t u = q.front(); q.pop();
+            Vec3 du = ref_dir[u] * static_cast<float>(flip_sign[u]);
+            for (size_t v : sel_adj[u]) {
+                if (flip_sign.count(v) || !ref_dir.count(v)) continue;
+                flip_sign[v] = (ref_dir[v].dot(du) >= 0.0f) ? 1 : -1;
+                q.push(v);
+            }
+        }
+    }
+
     std::vector<Vec3> pos = em.positions;
     for (size_t v : sel_v) {
-        auto it = transverse_nbs.find(v);
-        if (it == transverse_nbs.end() || it->second.empty()) continue;
-        // Deduplicate neighbors
-        auto& nbs = it->second;
-        std::sort(nbs.begin(), nbs.end());
-        nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
-        size_t target = (f >= 0.0f || nbs.size() == 1) ? nbs[0] : nbs[1];
-        Vec3 dir = em.positions[target] - em.positions[v];
-        pos[v] = em.positions[v] + dir * std::abs(f);
+        int sgn = flip_sign.count(v) ? flip_sign[v] : 1;
+        bool use_pos = (f * sgn >= 0.0f);
+        auto& list = use_pos ? pos_nbs[v] : neg_nbs[v];
+        if (list.empty()) list = use_pos ? neg_nbs[v] : pos_nbs[v];
+        if (list.empty()) continue;
+        Vec3 target = Vec3::zero();
+        for (size_t nb : list) target += em.positions[nb];
+        target = target / static_cast<float>(list.size());
+        pos[v] = em.positions[v] + (target - em.positions[v]) * std::abs(f);
     }
     return {true, build_mesh_compact(pos, em.faces, &em.creases), "Edge Slide"};
 }
@@ -1663,17 +1908,34 @@ ModelingResult op_mirror_mesh(const HalfEdgeMesh& mesh, int axis, bool merge_sea
     return {true, std::move(out), "Mirrored mesh"};
 }
 
-ModelingResult op_radial_sweep(const HalfEdgeMesh& mesh, uint32_t steps, float angle_deg, int axis) {
+ModelingResult op_radial_sweep(
+    const HalfEdgeMesh& mesh, uint32_t steps, float angle_deg, int axis, float screw_offset) {
     uint32_t st = std::clamp(steps, 3u, 64u);
     int ax = std::clamp(axis, 0, 2);
     Vec3 rot_axis = (ax == 0) ? Vec3::unit_x() : ((ax == 2) ? Vec3::unit_z() : Vec3::unit_y());
     ExtractedMesh em = extract_mesh(mesh);
     if (em.positions.empty()) return {false, mesh, "Empty mesh"};
 
-    // Extract unique boundary/profile edges to revolve
-    std::vector<Vec3> profile = em.positions;
     float total_rad = to_radians(angle_deg);
-    bool closed = std::abs(std::abs(angle_deg) - 360.0f) < 1.0f;
+    bool closed = (std::abs(std::abs(angle_deg) - 360.0f) < 1.0f) && (std::abs(screw_offset) < 1.0e-5f);
+
+    // Find directed boundary edges for lathe stitching on open profiles
+    std::map<std::pair<size_t, size_t>, int> edge_counts;
+    for (const auto& f : em.faces) {
+        for (size_t i = 0; i < f.size(); ++i) {
+            size_t a = f[i], b = f[(i + 1) % f.size()];
+            edge_counts[{std::min(a, b), std::max(a, b)}]++;
+        }
+    }
+    std::vector<std::pair<size_t, size_t>> boundary_edges;
+    for (const auto& f : em.faces) {
+        for (size_t i = 0; i < f.size(); ++i) {
+            size_t a = f[i], b = f[(i + 1) % f.size()];
+            if (edge_counts[{std::min(a, b), std::max(a, b)}] == 1) {
+                boundary_edges.emplace_back(a, b);
+            }
+        }
+    }
 
     std::vector<Vec3> pos;
     std::vector<std::vector<size_t>> faces;
@@ -1681,17 +1943,41 @@ ModelingResult op_radial_sweep(const HalfEdgeMesh& mesh, uint32_t steps, float a
     size_t copies = closed ? st : (st + 1);
     pos.reserve(m * copies);
     for (size_t c = 0; c < copies; ++c) {
-        float ang = total_rad * static_cast<float>(c) / static_cast<float>(st);
+        float t = static_cast<float>(c) / static_cast<float>(st);
+        float ang = total_rad * t;
+        Vec3 shift = rot_axis * (screw_offset * t);
         Quat q = Quat::from_axis_angle(rot_axis, ang);
-        for (const Vec3& p : em.positions) pos.push_back(q.rotate_vec3(p));
+        for (const Vec3& p : em.positions) pos.push_back(q.rotate_vec3(p) + shift);
     }
-    // Duplicate mesh copies around radial sweep
-    for (size_t c = 0; c < copies; ++c) {
-        for (const auto& f : em.faces) {
-            std::vector<size_t> nf;
-            nf.reserve(f.size());
-            for (size_t v : f) nf.push_back(c * m + v);
-            faces.push_back(std::move(nf));
+
+    if (!boundary_edges.empty()) {
+        // Lathe-stitch boundary profile edges across consecutive radial steps
+        for (size_t c = 0; c < st; ++c) {
+            size_t next_c = closed ? ((c + 1) % st) : (c + 1);
+            for (const auto& [a, b] : boundary_edges) {
+                faces.push_back({c * m + a, c * m + b, next_c * m + b, next_c * m + a});
+            }
+        }
+        if (!closed) {
+            for (const auto& f : em.faces) {
+                std::vector<size_t> f0, f1;
+                f0.reserve(f.size());
+                f1.reserve(f.size());
+                for (size_t i = f.size(); i-- > 0;) f0.push_back(f[i]);
+                for (size_t v : f) f1.push_back(st * m + v);
+                faces.push_back(std::move(f0));
+                faces.push_back(std::move(f1));
+            }
+        }
+    } else {
+        // Closed solid mesh: duplicate radially with helical pitch
+        for (size_t c = 0; c < copies; ++c) {
+            for (const auto& f : em.faces) {
+                std::vector<size_t> nf;
+                nf.reserve(f.size());
+                for (size_t v : f) nf.push_back(c * m + v);
+                faces.push_back(std::move(nf));
+            }
         }
     }
     return {true, build_mesh_compact(pos, faces), "Radial Sweep (" + std::to_string(st) + " steps)"};
@@ -2030,6 +2316,205 @@ ModelingResult op_subdivide_catmull_clark(const HalfEdgeMesh& mesh, uint32_t lev
 
     return {true, build_mesh_compact(pos, faces, &creases),
             "Catmull-Clark Subdivide (level=" + std::to_string(lv) + ", " + std::to_string(faces.size()) + " quads)"};
+}
+
+// =========================================================================
+// Blender-Inspired Topology & UV Tools: Tris to Quads, Loop Circle, UV Projection
+// =========================================================================
+
+ModelingResult op_tris_to_quads(const HalfEdgeMesh& mesh, const MeshSelection& sel, float max_angle_deg) {
+    ExtractedMesh em = extract_mesh(mesh);
+    auto sf = selected_face_indices(em, sel);
+    float cos_thresh = std::cos(to_radians(std::clamp(max_angle_deg, 1.0f, 179.0f)));
+
+    std::unordered_map<uint64_t, std::vector<size_t>> e_faces;
+    for (size_t fi = 0; fi < em.faces.size(); ++fi) {
+        const auto& f = em.faces[fi];
+        if (f.size() != 3 || !sf.count(fi)) continue;
+        for (size_t i = 0; i < 3; ++i) {
+            e_faces[edge_key(f[i], f[(i + 1) % 3])].push_back(fi);
+        }
+    }
+
+    struct CandPair {
+        size_t f0;
+        size_t f1;
+        uint64_t ek;
+        float score;
+    };
+    std::vector<CandPair> cands;
+    for (const auto& [k, fl] : e_faces) {
+        if (fl.size() != 2) continue;
+        size_t f0 = fl[0], f1 = fl[1];
+        Vec3 n0 = poly_normal(em.positions, em.faces[f0]);
+        Vec3 n1 = poly_normal(em.positions, em.faces[f1]);
+        float dot = n0.dot(n1);
+        if (dot < cos_thresh) continue;
+        cands.push_back({f0, f1, k, dot});
+    }
+    std::sort(cands.begin(), cands.end(), [](const CandPair& a, const CandPair& b) {
+        return a.score > b.score;
+    });
+
+    std::vector<bool> used(em.faces.size(), false);
+    std::vector<std::vector<size_t>> out_faces;
+    size_t merged = 0;
+
+    for (const auto& cp : cands) {
+        if (used[cp.f0] || used[cp.f1]) continue;
+        const auto& t0 = em.faces[cp.f0];
+        const auto& t1 = em.faces[cp.f1];
+        size_t a = static_cast<size_t>(cp.ek >> 32);
+        size_t b = static_cast<size_t>(cp.ek & 0xffffffffu);
+
+        auto find_dir = [](const std::vector<size_t>& f, size_t u, size_t v) -> int {
+            for (size_t i = 0; i < f.size(); ++i) {
+                if (f[i] == u && f[(i + 1) % f.size()] == v) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        int i0 = find_dir(t0, a, b);
+        int i1 = find_dir(t1, b, a);
+        if (i0 < 0 || i1 < 0) {
+            i0 = find_dir(t0, b, a);
+            i1 = find_dir(t1, a, b);
+        }
+        if (i0 < 0 || i1 < 0) continue;
+        size_t v_opp0 = t0[(i0 + 2) % 3];
+        size_t v_opp1 = t1[(i1 + 2) % 3];
+        size_t u = t0[static_cast<size_t>(i0)];
+        size_t v = t0[(i0 + 1) % 3];
+        out_faces.push_back({u, v_opp1, v, v_opp0});
+        used[cp.f0] = used[cp.f1] = true;
+        ++merged;
+    }
+
+    if (merged == 0) {
+        return {false, mesh, "No coplanar triangle pairs found within angle threshold"};
+    }
+    for (size_t fi = 0; fi < em.faces.size(); ++fi) {
+        if (!used[fi]) out_faces.push_back(em.faces[fi]);
+    }
+    return {true, build_mesh_compact(em.positions, out_faces, &em.creases),
+            "Tris to Quads (" + std::to_string(merged) + " quads created)"};
+}
+
+ModelingResult op_loop_circle(const HalfEdgeMesh& mesh, const MeshSelection& sel, float influence) {
+    ExtractedMesh em = extract_mesh(mesh);
+    auto sv_set = selected_vert_indices(mesh, em, sel);
+    if (sv_set.size() < 3) {
+        return {false, mesh, "Select a loop of 3+ vertices or edges for Loop Circle"};
+    }
+    float inf = std::clamp(influence, 0.0f, 1.0f);
+
+    std::vector<size_t> verts(sv_set.begin(), sv_set.end());
+    Vec3 center = Vec3::zero();
+    for (size_t v : verts) center += em.positions[v];
+    center = center / static_cast<float>(verts.size());
+
+    // Best-fit plane normal via Newell-style / averaged triangle cross products around centroid
+    Vec3 normal = Vec3::zero();
+    for (size_t i = 0; i < verts.size(); ++i) {
+        for (size_t j = i + 1; j < std::min(verts.size(), i + 4); ++j) {
+            normal += (em.positions[verts[i]] - center).cross(em.positions[verts[j]] - center);
+        }
+    }
+    if (normal.length_squared() < 1.0e-6f) normal = Vec3::unit_y();
+    else normal = normal.normalized();
+
+    Vec3 ref = (std::abs(normal.y) < 0.9f) ? Vec3::unit_y() : Vec3::unit_x();
+    Vec3 tx = ref.cross(normal).normalized();
+    Vec3 ty = normal.cross(tx).normalized();
+
+    float avg_r = 0.0f;
+    for (size_t v : verts) {
+        Vec3 d = em.positions[v] - center;
+        d = d - normal * d.dot(normal);
+        avg_r += d.length();
+    }
+    avg_r = std::max(avg_r / static_cast<float>(verts.size()), 0.05f);
+
+    std::sort(verts.begin(), verts.end(), [&](size_t a, size_t b) {
+        Vec3 da = em.positions[a] - center;
+        Vec3 db = em.positions[b] - center;
+        return std::atan2(da.dot(ty), da.dot(tx)) < std::atan2(db.dot(ty), db.dot(tx));
+    });
+
+    // Keep phase anchored at first vertex
+    Vec3 d0 = em.positions[verts[0]] - center;
+    float base_ang = std::atan2(d0.dot(ty), d0.dot(tx));
+
+    std::vector<Vec3> pos = em.positions;
+    for (size_t i = 0; i < verts.size(); ++i) {
+        float ang = base_ang + kTau * static_cast<float>(i) / static_cast<float>(verts.size());
+        Vec3 target = center + (tx * std::cos(ang) + ty * std::sin(ang)) * avg_r;
+        pos[verts[i]] = em.positions[verts[i]] * (1.0f - inf) + target * inf;
+    }
+
+    return {true, build_mesh_compact(pos, em.faces, &em.creases),
+            "Loop Circle (" + std::to_string(verts.size()) + " verts)"};
+}
+
+bool project_mesh_uvs(HalfEdgeMesh& mesh, const std::string& mode) {
+    Aabb b = mesh.bounds();
+    if (b.is_empty()) return false;
+    Vec3 sz = b.size();
+    Vec3 center = b.center();
+
+    std::string lower = mode;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+
+    mesh.faces.for_each([&](FaceId fid, const Face&) {
+        Vec3 fn = mesh.face_normal(fid);
+        auto hes = mesh.face_half_edges(fid);
+        for (HalfEdgeId hid : hes) {
+            HalfEdge* he = mesh.half_edges.get(hid);
+            if (!he) continue;
+            const Vertex* v = mesh.vertices.get(he->origin);
+            if (!v) continue;
+            Vec3 p = v->position;
+            float u = 0.0f, tv = 0.0f;
+            if (lower == "planar_y" || lower == "planar") {
+                u = (p.x - b.min.x) / std::max(sz.x, 1.0e-4f);
+                tv = (p.z - b.min.z) / std::max(sz.z, 1.0e-4f);
+            } else if (lower == "planar_z" || lower == "front") {
+                u = (p.x - b.min.x) / std::max(sz.x, 1.0e-4f);
+                tv = (p.y - b.min.y) / std::max(sz.y, 1.0e-4f);
+            } else if (lower == "spherical") {
+                Vec3 d = (p - center).normalized();
+                u = 0.5f + std::atan2(d.z, d.x) / kTau;
+                tv = 0.5f - std::asin(std::clamp(d.y, -1.0f, 1.0f)) / kPi;
+            } else {
+                // Box projection packed into a clean 3x2 non-overlapping UV atlas
+                float ax = std::abs(fn.x), ay = std::abs(fn.y), az = std::abs(fn.z);
+                int col = 0, row = 0;
+                float lu = 0.0f, lv = 0.0f;
+                if (ay >= ax && ay >= az) {
+                    col = 0; row = (fn.y >= 0.0f) ? 1 : 0;
+                    lu = (p.x - b.min.x) / std::max(sz.x, 1.0e-4f);
+                    lv = (p.z - b.min.z) / std::max(sz.z, 1.0e-4f);
+                } else if (ax >= ay && ax >= az) {
+                    col = 1; row = (fn.x >= 0.0f) ? 1 : 0;
+                    lu = (p.z - b.min.z) / std::max(sz.z, 1.0e-4f);
+                    lv = (p.y - b.min.y) / std::max(sz.y, 1.0e-4f);
+                } else {
+                    col = 2; row = (fn.z >= 0.0f) ? 1 : 0;
+                    lu = (p.x - b.min.x) / std::max(sz.x, 1.0e-4f);
+                    lv = (p.y - b.min.y) / std::max(sz.y, 1.0e-4f);
+                }
+                const float cw = 1.0f / 3.0f;
+                const float ch = 0.5f;
+                const float pad = 0.03f;
+                u = (static_cast<float>(col) * cw) + pad + lu * (cw - 2.0f * pad);
+                tv = (static_cast<float>(row) * ch) + pad + lv * (ch - 2.0f * pad);
+            }
+            he->uv = {u, tv};
+        }
+    });
+    mesh.dirty.uvs = true;
+    mesh.dirty.topology = true;
+    mesh.generation += 1;
+    return true;
 }
 
 } // namespace matcad

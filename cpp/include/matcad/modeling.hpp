@@ -30,16 +30,20 @@ ModelingResult op_thicken(const HalfEdgeMesh& mesh, float thickness);
 ModelingResult op_inset_polygons(
     const HalfEdgeMesh& mesh, const MeshSelection& sel, float inset, bool group_polys = true);
 ModelingResult op_bevel_polygons(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, float shift, float inset, bool group_polys = true);
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float shift, float inset,
+    bool group_polys = true, uint32_t segments = 1);
 ModelingResult op_bevel_edges(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, float width, uint32_t segments = 2);
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float width,
+    uint32_t segments = 2, float profile = 0.5f);
 ModelingResult op_bevel_vertices(
     const HalfEdgeMesh& mesh, const MeshSelection& sel, float width);
 
 // --- Slice & Cut Suite (Iter 15) ---
 ModelingResult op_loop_slice(
-    const HalfEdgeMesh& mesh, const MeshSelection& sel, uint32_t count = 1, float pinch = 0.0f);
-ModelingResult op_planar_slice(const HalfEdgeMesh& mesh, const Plane& plane);
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, uint32_t count = 1,
+    float pinch = 0.0f, float slide_offset = 0.0f);
+ModelingResult op_planar_slice(
+    const HalfEdgeMesh& mesh, const Plane& plane, int clear_side = 0, bool fill_cap = false);
 ModelingResult op_axis_slice(const HalfEdgeMesh& mesh, uint32_t nx, uint32_t ny, uint32_t nz);
 ModelingResult op_edge_slice(const HalfEdgeMesh& mesh, const MeshSelection& sel);
 
@@ -60,6 +64,10 @@ ModelingResult op_align_normals(const HalfEdgeMesh& mesh);
 ModelingResult op_triple(const HalfEdgeMesh& mesh, const MeshSelection& sel);
 ModelingResult op_spikey(const HalfEdgeMesh& mesh, const MeshSelection& sel, float spike_strength);
 ModelingResult op_make_poly(const HalfEdgeMesh& mesh, const MeshSelection& sel);
+ModelingResult op_tris_to_quads(
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float max_angle_deg = 40.0f);
+ModelingResult op_loop_circle(
+    const HalfEdgeMesh& mesh, const MeshSelection& sel, float influence = 1.0f);
 
 // --- Vertex Welding & Cleanup (Iter 17) ---
 ModelingResult op_merge_vertices(const HalfEdgeMesh& mesh, float distance = 0.002f);
@@ -75,7 +83,8 @@ ModelingResult op_mesh_cleanup(const HalfEdgeMesh& mesh, float weld_eps = 1.0e-4
 ModelingResult op_mirror_mesh(
     const HalfEdgeMesh& mesh, int axis = 0, bool merge_seam = true, float offset = 0.0f);
 ModelingResult op_radial_sweep(
-    const HalfEdgeMesh& mesh, uint32_t steps = 16, float angle_deg = 360.0f, int axis = 1);
+    const HalfEdgeMesh& mesh, uint32_t steps = 16, float angle_deg = 360.0f,
+    int axis = 1, float screw_offset = 0.0f);
 
 // --- Deformers & Catmull-Clark Sub-D (Iter 19) ---
 ModelingResult op_deform_push(
@@ -102,5 +111,8 @@ ModelingResult op_deform_magnet(
 void op_set_edge_crease(HalfEdgeMesh& mesh, const MeshSelection& sel, float weight);
 ModelingResult op_subdivide_catmull_clark(
     const HalfEdgeMesh& mesh, uint32_t levels = 1, bool faceted = false);
+
+// --- UV Projection ---
+bool project_mesh_uvs(HalfEdgeMesh& mesh, const std::string& mode = "box");
 
 } // namespace matcad

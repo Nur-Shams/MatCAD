@@ -126,10 +126,10 @@ class MatCadSplashScreen(QWidget):
         bm = painter.fontMetrics()
         bw = bm.horizontalAdvance(badge_text) + 18
         badge_rect = QRectF(24, 20, bw, 22)
-        painter.setPen(QPen(QColor(240, 130, 30, 190), 1.0))
+        painter.setPen(QPen(QColor(92, 184, 255, 190), 1.0))
         painter.setBrush(QColor(18, 20, 26, 185))
         painter.drawRoundedRect(badge_rect, 3.0, 3.0)
-        painter.setPen(QColor(246, 164, 78))
+        painter.setPen(QColor(148, 208, 250))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # Top-right Engine Pill
@@ -149,11 +149,11 @@ class MatCadSplashScreen(QWidget):
         painter.setPen(QColor(245, 247, 250))
         painter.drawText(26, self.height() - 88, "MatCAD")
 
-        # Amber accent dot next to title
+        # Sky-blue accent dot next to title
         tm = painter.fontMetrics()
         dot_x = 26 + tm.horizontalAdvance("MatCAD") + 6
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(240, 130, 30))
+        painter.setBrush(QColor(92, 184, 255))
         painter.drawEllipse(QRectF(dot_x, self.height() - 99, 8, 8))
 
         # Subtitle
@@ -173,14 +173,14 @@ class MatCadSplashScreen(QWidget):
         painter.drawText(28, self.height() - 28, self._stage_text)
 
         pct_str = f"{int(round(self._progress * 100)):3d}%"
-        painter.setPen(QColor(240, 146, 52))
+        painter.setPen(QColor(136, 198, 248))
         painter.drawText(
             QRect(self.width() - 90, self.height() - 42, 62, 18),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             pct_str,
         )
 
-        # Sleek Progress Track & Glowing Amber Bar
+        # Sleek Progress Track & Sky-Blue Bar
         bar_y = self.height() - 14
         bar_h = 4
         bar_x = 28
@@ -192,8 +192,8 @@ class MatCadSplashScreen(QWidget):
         fill_w = max(bar_w * self._progress, 6.0 if self._progress > 0 else 0.0)
         if fill_w > 0:
             bar_grad = QLinearGradient(bar_x, bar_y, bar_x + fill_w, bar_y)
-            bar_grad.setColorAt(0.0, QColor(217, 114, 24))
-            bar_grad.setColorAt(1.0, QColor(255, 172, 74))
+            bar_grad.setColorAt(0.0, QColor(59, 109, 156))
+            bar_grad.setColorAt(1.0, QColor(126, 196, 248))
             painter.setBrush(bar_grad)
             painter.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 2.0, 2.0)
 

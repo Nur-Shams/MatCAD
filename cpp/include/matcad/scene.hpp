@@ -97,6 +97,7 @@ enum class ShadingMode : uint32_t {
     Clay = 1,
     ShadedWireframe = 2,
     Wireframe = 3,
+    Solid = 4,
 };
 
 const char* shading_mode_label(ShadingMode mode);

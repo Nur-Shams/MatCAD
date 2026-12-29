@@ -27,3 +27,4 @@ Thumbs.db
 *.ppm
 *.png
 !python/matcad/assets/*.png
+!python/matcad/assets/icons/*.png

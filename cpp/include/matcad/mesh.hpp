@@ -77,6 +77,7 @@ struct RenderMeshData {
     std::vector<VertexId> corner_vertices;
     std::vector<std::array<float, 3>> wireframe_positions;
     std::vector<VertexId> wireframe_vertices;
+    uint32_t sharp_wire_vertex_count = 0;
     Aabb bounds = Aabb::empty();
 
     std::vector<Vec3> triangle_normals;

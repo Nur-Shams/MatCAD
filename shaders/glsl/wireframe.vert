@@ -19,7 +19,7 @@ layout(location = 0) out float out_selected;
 void main() {
     mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
     vec4 clip = frame.view_proj * (model * vec4(in_position, 1.0));
-    clip.z -= 0.00018 * clip.w;
+    clip.z -= 0.000022 * clip.w;
     gl_Position = clip;
     out_selected = in_inst_meta.x;
 }

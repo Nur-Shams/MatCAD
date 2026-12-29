@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -19,7 +19,9 @@ from PySide6.QtGui import (
     QPolygonF,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QComboBox, QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
+
+from .icons import get_icon
 
 
 SUPPORTED_DROP_EXTS = {".obj", ".stl", ".gltf", ".glb"}
@@ -35,6 +37,7 @@ VIEW_OPTIONS: list[tuple[str, str]] = [
 ]
 
 SHADING_OPTIONS: list[tuple[str, str]] = [
+    ("Solid (Blender)", "solid"),
     ("Advanced (PBR)", "pbr"),
     ("Default (Modo Clay)", "clay"),
     ("Maya Shaded + Wire", "shaded_wire"),
@@ -64,6 +67,9 @@ class ViewportWidget(QWidget):
     stats_updated = Signal(dict)
     pick_completed = Signal(dict)
     transform_changed = Signal(bool)  # True when committed, False during live drag
+    tool_params_updated = Signal(dict)
+    tool_commit_requested = Signal()
+    tool_cancel_requested = Signal()
     files_dropped = Signal(list)
     log_message = Signal(str)
     activated = Signal(int)
@@ -80,10 +86,13 @@ class ViewportWidget(QWidget):
 
         self._last_pos = QPointF()
         self._press_pos = QPointF()
-        self._drag_mode: str | None = None  # "orbit" | "pan" | "zoom" | "gizmo" | "marquee"
+        self._drag_mode: str | None = None  # "orbit" | "pan" | "zoom" | "gizmo" | "tool_handle" | "marquee"
         self._hovered_gizmo_axis: str | None = None
         self._active_gizmo_axis: str | None = None
         self._gizmo_cache: dict[str, Any] = {}
+        self._tool_handle_cache: dict[str, Any] = {}
+        self._hovered_tool_handle: str | None = None
+        self._active_tool_handle: str | None = None
         self._marquee_start = QPointF()
         self._marquee_cur = QPointF()
         self._marquee_active = False
@@ -231,15 +240,55 @@ class ViewportWidget(QWidget):
 
         return None
 
+    def _hit_test_tool_handle(self, pos: QPointF) -> str | None:
+        h = self._session.get_tool_handle_screen_data(self._pane_id, float(self.width()), float(self.height()))
+        self._tool_handle_cache = h
+        if not h.get("visible"):
+            return None
+        px, py = pos.x(), pos.y()
+        ox, oy = h["origin_px"]
+        if h.get("has_primary"):
+            tx, ty = h["primary_px"]
+            if math.hypot(px - tx, py - ty) <= 14.0 or _dist_point_segment(px, py, ox, oy, tx, ty) <= 10.0:
+                return "primary"
+        if h.get("has_secondary"):
+            sx, sy = h["secondary_px"]
+            if math.hypot(px - sx, py - sy) <= 14.0 or _dist_point_segment(px, py, ox, oy, sx, sy) <= 10.0:
+                return "secondary"
+        if h.get("has_angle_ring"):
+            pts = h.get("ring_pts", [])
+            for i in range(len(pts) - 1):
+                if _dist_point_segment(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= 9.0:
+                    return "primary"
+        return None
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and self._drag_mode == "gizmo":
-            self._session.end_gizmo_drag(False)
-            self._drag_mode = None
-            self._active_gizmo_axis = None
-            self.transform_changed.emit(True)
-            self._dirty = True
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._session.is_interactive_tool_active():
+            self.tool_commit_requested.emit()
             event.accept()
             return
+        if key == Qt.Key.Key_Escape:
+            if self._drag_mode == "gizmo":
+                self._session.end_gizmo_drag(False)
+                self._drag_mode = None
+                self._active_gizmo_axis = None
+                self.transform_changed.emit(True)
+                self._dirty = True
+                event.accept()
+                return
+            if self._drag_mode == "tool_handle":
+                self._session.end_tool_handle_drag()
+                self._drag_mode = None
+                self._active_tool_handle = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.tool_cancel_requested.emit()
+                event.accept()
+                return
+            if self._session.is_interactive_tool_active():
+                self.tool_cancel_requested.emit()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -281,6 +330,17 @@ class ViewportWidget(QWidget):
         if btn == Qt.MouseButton.LeftButton:
             ndc_x, ndc_y, aspect = self._screen_to_ndc(event.position())
 
+            # 0. Active Interactive Tool Handle or Modo-style viewport haul drag
+            if self._session.is_interactive_tool_active():
+                part = self._hit_test_tool_handle(event.position()) or "haul"
+                if self._session.begin_tool_handle_drag(self._pane_id, part, ndc_x, ndc_y, aspect):
+                    self._drag_mode = "tool_handle"
+                    self._active_tool_handle = part
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    self.update()
+                    event.accept()
+                    return
+
             # 1. Element Move (T): grab & drag component directly under cursor
             if self._session.get_transform_tool() == "element_move":
                 if self._session.begin_element_move(self._pane_id, ndc_x, ndc_y, aspect):
@@ -316,6 +376,16 @@ class ViewportWidget(QWidget):
         dx = pos.x() - self._last_pos.x()
         dy = pos.y() - self._last_pos.y()
         self._last_pos = pos
+
+        if self._drag_mode == "tool_handle":
+            ndc_x, ndc_y, aspect = self._screen_to_ndc(pos)
+            snap_override = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            res = self._session.update_tool_handle_drag(self._pane_id, ndc_x, ndc_y, aspect, snap_override)
+            self._dirty = True
+            if res.get("ok"):
+                self.tool_params_updated.emit(res.get("params", {}))
+            event.accept()
+            return
 
         if self._drag_mode == "gizmo":
             ndc_x, ndc_y, aspect = self._screen_to_ndc(pos)
@@ -356,18 +426,37 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
-        # Hover gizmo feedback (lightweight overlay repaint only — zero GPU cost!)
+        # Hover handle / gizmo feedback (lightweight overlay repaint only — zero GPU cost!)
         if self._drag_mode is None:
-            hov = self._hit_test_gizmo(pos)
-            if hov != self._hovered_gizmo_axis:
-                self._hovered_gizmo_axis = hov
-                self.setCursor(Qt.CursorShape.OpenHandCursor if hov else Qt.CursorShape.ArrowCursor)
-                self.update()
+            if self._session.is_interactive_tool_active():
+                hov_t = self._hit_test_tool_handle(pos)
+                if hov_t != self._hovered_tool_handle:
+                    self._hovered_tool_handle = hov_t
+                    self.setCursor(Qt.CursorShape.OpenHandCursor if hov_t else Qt.CursorShape.CrossCursor)
+                    self.update()
+            else:
+                hov = self._hit_test_gizmo(pos)
+                if hov != self._hovered_gizmo_axis:
+                    self._hovered_gizmo_axis = hov
+                    self.setCursor(Qt.CursorShape.OpenHandCursor if hov else Qt.CursorShape.ArrowCursor)
+                    self.update()
 
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         mods = event.modifiers()
+        if self._drag_mode == "tool_handle":
+            res = self._session.end_tool_handle_drag()
+            self._drag_mode = None
+            self._active_tool_handle = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            if res.get("ok"):
+                self.tool_params_updated.emit(res.get("params", {}))
+            self._dirty = True
+            self.update()
+            event.accept()
+            return
+
         if self._drag_mode == "gizmo":
             self._session.end_gizmo_drag(True)
             self._drag_mode = None
@@ -393,10 +482,12 @@ class ViewportWidget(QWidget):
                 self._dirty = True
                 self.pick_completed.emit(res)
             else:
-                # Single LMB click -> C++ BLAS/TLAS ray pick (Shift+LMB additive)
+                # Single LMB click -> C++ BLAS/TLAS ray pick (strict Vert/Edge pixel screen pick!)
                 ndc_x, ndc_y, aspect = self._screen_to_ndc(event.position())
                 additive = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-                res = self._session.pane_pick_at(self._pane_id, ndc_x, ndc_y, aspect, additive)
+                res = self._session.pane_pick_at(
+                    self._pane_id, ndc_x, ndc_y, aspect, additive, float(self.width()), float(self.height())
+                )
                 self._last_pick_ms = float(res.get("pick_ms", 0.0))
                 self._dirty = True
                 self.pick_completed.emit(res)
@@ -411,6 +502,13 @@ class ViewportWidget(QWidget):
         delta = event.angleDelta().y()
         if delta != 0:
             self.activated.emit(self._pane_id)
+            if self._session.is_interactive_tool_active() and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                res = self._session.adjust_tool_wheel_param(1 if delta > 0 else -1)
+                if res.get("ok"):
+                    self.tool_params_updated.emit(res.get("params", {}))
+                    self._dirty = True
+                    event.accept()
+                    return
             self._session.pane_camera_zoom(self._pane_id, float(delta) * 0.65 * self._zoom_sens)
             self._dirty = True
             event.accept()
@@ -445,10 +543,119 @@ class ViewportWidget(QWidget):
         else:
             painter.fillRect(self.rect(), QColor(36, 39, 45))
 
-        self._draw_transform_gizmo(painter)
+        if self._session.is_interactive_tool_active():
+            self._draw_tool_handle(painter)
+        else:
+            self._draw_transform_gizmo(painter)
         self._draw_marquee_rect(painter)
         self._draw_modo_maya_hud(painter)
         painter.end()
+
+    # ------------------------------------------------------------------
+    # Interactive 3D Tool Handle Overlay (Live Modeling Parameters)
+    # ------------------------------------------------------------------
+    def _draw_tool_handle(self, painter: QPainter) -> None:
+        h = self._session.get_tool_handle_screen_data(self._pane_id, float(self.width()), float(self.height()))
+        self._tool_handle_cache = h
+        if h.get("visible"):
+            ox, oy = h["origin_px"]
+            hot = self._active_tool_handle or self._hovered_tool_handle
+            col_hot = QColor(186, 234, 255)
+            col_p = QColor(92, 184, 255)
+            col_s = QColor(110, 212, 152)
+
+            # Optional angle ring
+            if h.get("has_angle_ring"):
+                pts = h.get("ring_pts", [])
+                if len(pts) >= 2:
+                    painter.setPen(QPen(col_hot if hot == "primary" else QColor(88, 198, 248, 215), 2.1))
+                    painter.drawPolyline(QPolygonF([QPointF(p[0], p[1]) for p in pts]))
+
+            badge_font = QFont("JetBrains Mono", 8)
+            badge_font.setBold(True)
+            painter.setFont(badge_font)
+            fm = painter.fontMetrics()
+
+            def _draw_pill(x: float, y: float, text: str, border: QColor) -> None:
+                pw = fm.horizontalAdvance(text) + 10
+                ph = fm.height() + 4
+                rx = max(6.0, min(x, self.width() - pw - 6.0))
+                ry = max(32.0, min(y, self.height() - ph - 6.0))
+                rect = QRectF(rx, ry, pw, ph)
+                painter.setPen(QPen(border, 1.1))
+                painter.setBrush(QColor(18, 20, 26, 222))
+                painter.drawRoundedRect(rect, 3.0, 3.0)
+                painter.setPen(QColor(224, 242, 255))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+            # Secondary tangent handle (subtle green shaft + square knob)
+            if h.get("has_secondary"):
+                sx, sy = h["secondary_px"]
+                is_hot = hot == "secondary"
+                c = col_hot if is_hot else col_s
+                painter.setPen(QPen(c, 3.4 if is_hot else 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(ox, oy), QPointF(sx, sy))
+                hs = 6.5 if is_hot else 5.2
+                painter.setPen(QPen(QColor(18, 20, 24), 1.3))
+                painter.setBrush(c)
+                painter.drawRect(QRectF(sx - hs, sy - hs, hs * 2.0, hs * 2.0))
+                skey = h.get("secondary_key", "secondary")
+                sval = float(h.get("secondary_val", 0.0))
+                _draw_pill(sx + 10.0, sy - 10.0, f"{skey}: {sval:.2f}", c)
+
+            # Primary normal handle (sky-blue shaft + arrowhead cone)
+            if h.get("has_primary"):
+                tx, ty = h["primary_px"]
+                is_hot = hot in ("primary", "haul")
+                c = col_hot if is_hot else col_p
+                painter.setPen(QPen(c, 3.8 if is_hot else 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(ox, oy), QPointF(tx, ty))
+                vx, vy = tx - ox, ty - oy
+                ln = math.hypot(vx, vy)
+                if ln > 8.0:
+                    ux, uy = vx / ln, vy / ln
+                    px_v, py_v = -uy, ux
+                    tip = QPointF(tx + ux * 6.0, ty + uy * 6.0)
+                    b1 = QPointF(tx - ux * 11.0 + px_v * 5.8, ty - uy * 11.0 + py_v * 5.8)
+                    b2 = QPointF(tx - ux * 11.0 - px_v * 5.8, ty - uy * 11.0 - py_v * 5.8)
+                    painter.setPen(QPen(QColor(18, 20, 24), 1.0))
+                    painter.setBrush(c)
+                    painter.drawPolygon(QPolygonF([tip, b1, b2]))
+                else:
+                    painter.setBrush(c)
+                    painter.drawEllipse(QPointF(tx, ty), 6.0, 6.0)
+                pkey = h.get("primary_key", "primary")
+                pval = float(h.get("primary_val", 0.0))
+                _draw_pill(tx + 12.0, ty - 14.0, f"{pkey}: {pval:.2f}", c)
+
+            # Origin diamond anchor
+            r = 5.5
+            painter.setPen(QPen(QColor(18, 20, 24), 1.4))
+            painter.setBrush(QColor(224, 242, 255))
+            painter.drawPolygon(QPolygonF([
+                QPointF(ox, oy - r), QPointF(ox + r, oy), QPointF(ox, oy + r), QPointF(ox - r, oy)
+            ]))
+
+        # Top-center floating interactive tool banner
+        readout = h.get("readout", "") if h.get("dragging") else ""
+        banner_txt = (
+            f"{self._active_tool_label}  |  {readout}  •  Enter: OK  •  Esc: Cancel"
+            if readout
+            else f"{self._active_tool_label}  |  Drag handle or viewport  •  Ctrl+Wheel: Steps  •  Enter: OK  •  Esc: Cancel"
+        )
+        bf = QFont("Segoe UI", 8.5)
+        bf.setBold(True)
+        painter.setFont(bf)
+        bfm = painter.fontMetrics()
+        bw = min(self.width() - 16, bfm.horizontalAdvance(banner_txt) + 22)
+        bh = bfm.height() + 8
+        bx = (self.width() - bw) * 0.5
+        rect = QRectF(bx, 8.0, bw, bh)
+        painter.setPen(QPen(QColor(92, 184, 255, 225), 1.2))
+        painter.setBrush(QColor(18, 20, 26, 224))
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+        painter.setPen(QColor(224, 242, 255))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, banner_txt)
 
     # ------------------------------------------------------------------
     # Crisp 3D-Projected Move / Rotate / Scale / Combined Gizmo Overlay
@@ -465,7 +672,7 @@ class ViewportWidget(QWidget):
         col_x = QColor(236, 74, 68)
         col_y = QColor(92, 212, 92)
         col_z = QColor(72, 146, 245)
-        col_hot = QColor(255, 214, 72)
+        col_hot = QColor(145, 222, 255)
         col_center = QColor(115, 224, 242)
 
         ox, oy = g["origin_px"]
@@ -582,19 +789,19 @@ class ViewportWidget(QWidget):
             bx = max(8.0, min(ox + 16.0, self.width() - rw - 8.0))
             by = max(8.0, min(oy - rh - 16.0, self.height() - rh - 8.0))
             box = QRectF(bx, by, rw, rh)
-            painter.setPen(QPen(QColor(245, 148, 56), 1.2))
+            painter.setPen(QPen(QColor(92, 184, 255), 1.2))
             painter.setBrush(QColor(20, 22, 28, 225))
             painter.drawRoundedRect(box, 3.0, 3.0)
-            painter.setPen(QColor(255, 232, 180))
+            painter.setPen(QColor(224, 242, 255))
             painter.drawText(box, Qt.AlignmentFlag.AlignCenter, readout)
 
     def _draw_marquee_rect(self, painter: QPainter) -> None:
         if not self._marquee_active:
             return
         rect = QRectF(self._marquee_start, self._marquee_cur).normalized()
-        pen = QPen(QColor(245, 148, 56, 230), 1.3, Qt.PenStyle.DashLine)
+        pen = QPen(QColor(102, 188, 255, 230), 1.3, Qt.PenStyle.DashLine)
         painter.setPen(pen)
-        painter.setBrush(QColor(240, 130, 30, 38))
+        painter.setBrush(QColor(82, 168, 245, 42))
         painter.drawRect(rect)
 
     def _draw_modo_maya_hud(self, painter: QPainter) -> None:
@@ -653,7 +860,8 @@ class ViewportPane(QFrame):
     """Modo-style viewport container pairing a compact view/shading header bar with a 3D canvas."""
 
     activated = Signal(int)
-    maximize_requested = Signal(int)
+    layout_requested = Signal(str)  # "single" | "dual" | "quad"
+    settings_requested = Signal(int)  # pane_id
     shading_changed = Signal(int, str)
     view_changed = Signal(int, str)
 
@@ -679,11 +887,11 @@ class ViewportPane(QFrame):
         bar = QFrame(self)
         bar.setObjectName("ViewportBar")
         bh = QHBoxLayout(bar)
-        bh.setContentsMargins(4, 1, 4, 1)
-        bh.setSpacing(3)
+        bh.setContentsMargins(3, 1, 3, 1)
+        bh.setSpacing(2)
 
         self._view_combo = QComboBox(bar)
-        self._view_combo.setMinimumWidth(84)
+        self._view_combo.setMinimumWidth(86)
         self._view_combo.setToolTip("Viewport Camera View (Perspective / Orthographic)")
         for label, key in VIEW_OPTIONS:
             self._view_combo.addItem(label, key)
@@ -691,7 +899,7 @@ class ViewportPane(QFrame):
         bh.addWidget(self._view_combo)
 
         self._shading_combo = QComboBox(bar)
-        self._shading_combo.setMinimumWidth(114)
+        self._shading_combo.setMinimumWidth(116)
         self._shading_combo.setToolTip("Viewport Shading Style")
         for label, key in SHADING_OPTIONS:
             self._shading_combo.addItem(label, key)
@@ -699,26 +907,64 @@ class ViewportPane(QFrame):
         bh.addWidget(self._shading_combo)
 
         self._btn_grid = QToolButton(bar)
-        self._btn_grid.setText("Grid")
-        self._btn_grid.setToolTip("Toggle Workplane Grid in this Viewport")
+        self._btn_grid.setObjectName("VpIconBtn")
+        self._btn_grid.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_grid.setIcon(get_icon("vp_grid", size=13, active_color="#d8eeff"))
+        self._btn_grid.setIconSize(QSize(13, 13))
+        self._btn_grid.setToolTip("Toggle Workplane Grid in this Viewport (G)")
         self._btn_grid.setCheckable(True)
         self._btn_grid.setChecked(True)
         self._btn_grid.toggled.connect(self._on_grid_toggled)
         bh.addWidget(self._btn_grid)
 
-        btn_fit = QToolButton(bar)
-        btn_fit.setText("Fit")
-        btn_fit.setToolTip("Frame All in this Viewport (A)")
-        btn_fit.clicked.connect(self.frame_all)
-        bh.addWidget(btn_fit)
+        self._btn_fit = QToolButton(bar)
+        self._btn_fit.setObjectName("VpIconBtn")
+        self._btn_fit.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_fit.setIcon(get_icon("vp_fit", size=13))
+        self._btn_fit.setIconSize(QSize(13, 13))
+        self._btn_fit.setToolTip("Frame All in this Viewport (A)")
+        self._btn_fit.clicked.connect(self.frame_all)
+        bh.addWidget(self._btn_fit)
 
         bh.addStretch()
 
-        self._btn_max = QToolButton(bar)
-        self._btn_max.setText("Max")
-        self._btn_max.setToolTip("Maximize / Restore this Viewport Pane")
-        self._btn_max.clicked.connect(lambda: self.maximize_requested.emit(self._pane_id))
-        bh.addWidget(self._btn_max)
+        # Viewport Split Icon Switcher (visible ONLY inside the active viewport header)
+        self._split_box = QWidget(bar)
+        sb_lay = QHBoxLayout(self._split_box)
+        sb_lay.setContentsMargins(0, 0, 0, 0)
+        sb_lay.setSpacing(2)
+        self._split_group = QButtonGroup(self)
+        self._split_group.setExclusive(True)
+        self._split_btns: dict[str, QToolButton] = {}
+        for lkey, icon_name, tip in [
+            ("single", "vp_single", "Single Viewport (Ctrl+1)"),
+            ("dual", "vp_dual", "Dual Split Viewport (Ctrl+2)"),
+            ("quad", "vp_quad", "Quad Split Viewport (Ctrl+4)"),
+        ]:
+            sb = QToolButton(self._split_box)
+            sb.setObjectName("VpSplitIconBtn")
+            sb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            sb.setIcon(get_icon(icon_name, size=12, active_color="#d8eeff"))
+            sb.setIconSize(QSize(12, 12))
+            sb.setToolTip(tip)
+            sb.setCheckable(True)
+            sb.setChecked(lkey == "single")
+            sb.clicked.connect(lambda _=False, k=lkey: self.layout_requested.emit(k))
+            self._split_group.addButton(sb)
+            self._split_btns[lkey] = sb
+            sb_lay.addWidget(sb)
+        self._split_box.setVisible(pane_id == 0)
+        bh.addWidget(self._split_box)
+
+        # Per-Viewport Settings Gear Icon (replaces old Max button)
+        self._btn_settings = QToolButton(bar)
+        self._btn_settings.setObjectName("VpSettingsBtn")
+        self._btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_settings.setIcon(get_icon("vp_settings", size=12))
+        self._btn_settings.setIconSize(QSize(12, 12))
+        self._btn_settings.setToolTip("Viewport Settings (Local Overrides)")
+        self._btn_settings.clicked.connect(lambda: self.settings_requested.emit(self._pane_id))
+        bh.addWidget(self._btn_settings)
 
         lay.addWidget(bar)
 
@@ -736,8 +982,16 @@ class ViewportPane(QFrame):
 
     def set_active(self, active: bool) -> None:
         self.setProperty("active", "true" if active else "false")
+        self._split_box.setVisible(bool(active))
         self.style().unpolish(self)
         self.style().polish(self)
+
+    def set_layout_mode(self, mode: str) -> None:
+        btn = self._split_btns.get(mode)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(True)
+            btn.blockSignals(False)
 
     def set_view(self, view_key: str, emit: bool = True) -> None:
         self._session.set_pane_view(self._pane_id, view_key)

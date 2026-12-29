@@ -278,6 +278,42 @@ int test_phase2_modeling_and_selection() {
     REQUIRE(mir_weld.modified && mir_weld.mesh.faces.size() == 10 && !mir_weld.mesh.validate().has_value());
     auto mir_sep = op_mirror_mesh(cube, 0, false, 1.0f);
     REQUIRE(mir_sep.modified && mir_sep.mesh.faces.size() == 12);
+
+    // 5. Upgraded Modo/Blender modeling ops & UV projection
+    auto bev_prof = op_bevel_edges(cube, e1, 0.08f, 3, 0.8f);
+    REQUIRE(bev_prof.modified && bev_prof.mesh.faces.size() > bev.mesh.faces.size());
+    REQUIRE(!bev_prof.mesh.validate().has_value());
+
+    auto ls_slide = op_loop_slice(cube, e1, 1, 0.0f, 0.2f);
+    REQUIRE(ls_slide.modified && !ls_slide.mesh.validate().has_value());
+
+    MeshSelection es_sel;
+    es_sel.edges.insert(ls_slide.mesh.edges.keys()[0]);
+    auto es_res = op_edge_slide(ls_slide.mesh, es_sel, 0.3f);
+    REQUIRE(es_res.modified);
+
+    auto bisect = op_planar_slice(cube, Plane::world_xz(), 1, true);
+    REQUIRE(bisect.modified && bisect.mesh.faces.size() >= 5);
+
+    auto tri_cube = op_triple(cube, MeshSelection{});
+    REQUIRE(tri_cube.modified && tri_cube.mesh.faces.size() == 12);
+    auto t2q = op_tris_to_quads(tri_cube.mesh, MeshSelection{}, 45.0f);
+    REQUIRE(t2q.modified && t2q.mesh.faces.size() == 6);
+
+    MeshSelection v_sel;
+    for (auto vid : cube.vertices.keys()) {
+        if (cube.vertices[vid].position.y > 0.0f) v_sel.vertices.insert(vid);
+    }
+    auto lc = op_loop_circle(cube, v_sel, 1.0f);
+    REQUIRE(lc.modified);
+
+    HalfEdgeMesh uv_cube = cube;
+    REQUIRE(project_mesh_uvs(uv_cube, "box"));
+    bool has_nonzero_uv = false;
+    uv_cube.half_edges.for_each([&](HalfEdgeId, const HalfEdge& he) {
+        if (std::abs(he.uv.x) > 1e-4f || std::abs(he.uv.y) > 1e-4f) has_nonzero_uv = true;
+    });
+    REQUIRE(has_nonzero_uv);
     return 0;
 }
 

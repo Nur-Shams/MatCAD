@@ -541,6 +541,11 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
         }
     }
 
+    std::vector<std::pair<VertexId, VertexId>> sharp_edges;
+    std::vector<std::pair<VertexId, VertexId>> smooth_edges;
+    sharp_edges.reserve(edges.size());
+    smooth_edges.reserve(edges.size());
+
     edges.for_each([&](EdgeId, const Edge& edge) {
         const HalfEdge* he = half_edges.get(edge.half_edge);
         if (!he) return;
@@ -548,6 +553,28 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
         if (!next_he) return;
         VertexId a = he->origin;
         VertexId b = next_he->origin;
+
+        bool is_sharp = !he->twin.has_value() || edge.crease > 0.01f;
+        if (!is_sharp) {
+            const HalfEdge* tw = half_edges.get(*he->twin);
+            if (!tw || he->face.index >= face_normals.size() || tw->face.index >= face_normals.size()) {
+                is_sharp = true;
+            } else {
+                const Vec3& na = face_normals[he->face.index];
+                const Vec3& nb = face_normals[tw->face.index];
+                if (na.dot(nb) < kSmoothCosThreshold) {
+                    is_sharp = true;
+                }
+            }
+        }
+        if (is_sharp) {
+            sharp_edges.emplace_back(a, b);
+        } else {
+            smooth_edges.emplace_back(a, b);
+        }
+    });
+
+    auto push_wire_pair = [&](VertexId a, VertexId b) {
         uint32_t wa = static_cast<uint32_t>(data.wireframe_positions.size());
         uint32_t wb = wa + 1;
         data.wireframe_positions.push_back(vertices[a].position.to_array());
@@ -556,7 +583,11 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
         data.wireframe_vertices.push_back(b);
         data.vertex_to_wire[a.index].push_back(wa);
         data.vertex_to_wire[b.index].push_back(wb);
-    });
+    };
+
+    for (const auto& [a, b] : sharp_edges) push_wire_pair(a, b);
+    data.sharp_wire_vertex_count = static_cast<uint32_t>(data.wireframe_positions.size());
+    for (const auto& [a, b] : smooth_edges) push_wire_pair(a, b);
 
     return data;
 }

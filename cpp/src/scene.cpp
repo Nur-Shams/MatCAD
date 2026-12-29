@@ -143,6 +143,7 @@ const char* shading_mode_label(ShadingMode mode) {
         case ShadingMode::Clay: return "Clay";
         case ShadingMode::ShadedWireframe: return "Shaded + Wire";
         case ShadingMode::Wireframe: return "Wireframe";
+        case ShadingMode::Solid: return "Solid";
     }
     return "PBR";
 }

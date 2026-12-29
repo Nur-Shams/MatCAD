@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -90,6 +91,7 @@ struct GpuMesh {
     AllocatedBuffer wire_buf;
     uint32_t index_count = 0;
     uint32_t wire_vertex_count = 0;
+    uint32_t sharp_wire_vertex_count = 0;
     uint64_t synced_generation = 0;
 
     void destroy(VkDevice dev) {
@@ -1163,6 +1165,7 @@ struct VulkanBackend::Impl {
                 false);
             queue_buffer_copy(gm.wire_buf.buffer, 0, gm.cpu_cache.wireframe_positions.data(), bytes);
             gm.wire_vertex_count = static_cast<uint32_t>(gm.cpu_cache.wireframe_positions.size());
+            gm.sharp_wire_vertex_count = gm.cpu_cache.sharp_wire_vertex_count;
         }
 
         gpu_meshes.emplace(mesh_id, std::move(gm));
@@ -1324,6 +1327,25 @@ struct VulkanBackend::Impl {
             cfg.grid.opacity,
             cfg.grid.show_axes ? 1.0f : 0.0f,
         };
+        frame.shading_color_override = {
+            cfg.display.shading_color[0],
+            cfg.display.shading_color[1],
+            cfg.display.shading_color[2],
+            cfg.display.override_shading_color ? 1.0f : 0.0f,
+        };
+        frame.wire_sel_color = {
+            cfg.display.wire_color[0],
+            cfg.display.wire_color[1],
+            cfg.display.wire_color[2],
+            1.0f,
+        };
+        auto to_lin = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
+        frame.selection_color = {
+            to_lin(cfg.display.selection_color[0]),
+            to_lin(cfg.display.selection_color[1]),
+            to_lin(cfg.display.selection_color[2]),
+            cfg.item_mode_active ? 1.0f : 0.0f,
+        };
         std::memcpy(frame_ubo.mapped, &frame, sizeof(FrameUniforms));
 
         // Frustum culling & batching by (MeshId, MaterialId)
@@ -1349,10 +1371,13 @@ struct VulkanBackend::Impl {
             ++stats.visible_instances;
             stats.triangles += tri_cnt;
 
+            bool is_sel = (selected_instance && *selected_instance == inst_id) ||
+                          (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
+                           cfg.selected_instances.end());
             GpuInstance gi{};
             gi.model = model.to_cols_array_2d();
             gi.meta = {
-                (selected_instance && *selected_instance == inst_id) ? 1.0f : 0.0f,
+                is_sel ? 1.0f : 0.0f,
                 cfg.show_falloff_heatmap ? 1.0f : 0.0f,
                 0.0f,
                 0.0f,
@@ -1424,7 +1449,8 @@ struct VulkanBackend::Impl {
 
         bool draw_solid = (scene.shading_mode != ShadingMode::Wireframe);
         bool draw_wire = (scene.shading_mode == ShadingMode::ShadedWireframe ||
-                          scene.shading_mode == ShadingMode::Wireframe);
+                          scene.shading_mode == ShadingMode::Wireframe ||
+                          scene.shading_mode == ShadingMode::Solid);
 
         if (draw_solid && cfg.depth_prepass && !draw_batches.empty()) {
             vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_prepass_pipe);
@@ -1467,11 +1493,14 @@ struct VulkanBackend::Impl {
             vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe_pipe);
             for (const auto& b : draw_batches) {
                 const auto& gm = gpu_meshes.at(b.mesh_id);
-                if (gm.wire_vertex_count == 0) continue;
+                uint32_t wc = (scene.shading_mode == ShadingMode::Solid)
+                                  ? gm.sharp_wire_vertex_count
+                                  : gm.wire_vertex_count;
+                if (wc == 0) continue;
                 VkBuffer vbs[2] = {gm.wire_buf.buffer, instance_buf.buffer};
                 VkDeviceSize offs[2] = {0, 0};
                 vkCmdBindVertexBuffers(cmd_buf, 0, 2, vbs, offs);
-                vkCmdDraw(cmd_buf, gm.wire_vertex_count, b.instance_count, 0, b.first_instance);
+                vkCmdDraw(cmd_buf, wc, b.instance_count, 0, b.first_instance);
                 if (!draw_solid) ++stats.draw_calls;
             }
         }
@@ -1508,7 +1537,12 @@ struct VulkanBackend::Impl {
         vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe);
         vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe_layout,
                                 0, 1, &tonemap_ds, 0, nullptr);
-        TonemapParams tp{cfg.hdr_tonemap ? 1.0f : 0.0f, {0.0f, 0.0f, 0.0f}};
+        TonemapParams tp{
+            cfg.hdr_tonemap ? 1.0f : 0.0f,
+            cfg.display.edge_antialiasing ? 1.0f : 0.0f,
+            1.0f / static_cast<float>(std::max(width, 1u)),
+            1.0f / static_cast<float>(std::max(height, 1u)),
+        };
         vkCmdPushConstants(cmd_buf, tonemap_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(TonemapParams), &tp);
         vkCmdDraw(cmd_buf, 3, 1, 0, 0);
