@@ -45,12 +45,16 @@ jobs:
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
             libxcb-xinerama0 libxcb-xfixes0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3
 
-      - name: Install Windows Vulkan SDK
+      - name: Install Windows Vulkan SDK (headers, vulkan-1.lib, glslc)
         if: runner.os == 'Windows'
-        uses: humbletim/install-vulkan-sdk@v1.2
-        with:
-          version: latest
-          cache: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          Start-Process -FilePath .\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install", "com.lunarg.vulkan.core" -Wait -NoNewWindow
+          Remove-Item .\vulkan-sdk.exe -Force
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\VulkanSDK\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\VulkanSDK\Bin\glslc.exe" --version
 
       - name: Install Python build & packaging dependencies (PySide6 6.10.3 + PyInstaller)
         run: python -m pip install -r requirements.txt pyinstaller
@@ -136,14 +140,15 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG_NAME="${INPUT_TAG}"
           fi
-          NOTES="MatCAD ${TAG_NAME} — Qt 6.10.3 (PySide6) + C++20 + Vulkan 1.3 & DirectX 12 hybrid Maya/VS Code 3D studio.
-
-Downloads:
-- **MatCAD.exe** — Standalone Windows executable (Vulkan 1.3 primary, DirectX 12 option; no Python install required)
-- **matcad-windows-x86_64.zip** — Windows bundle including MatCAD.exe + matcad_bench.exe
-- **matcad-linux-x86_64.tar.gz** — Standalone Linux executable + matcad_bench
-
-Controls: Alt+LMB orbit, Alt+MMB pan, Alt+RMB/Wheel zoom, LMB BVH pick, 1-4 shading modes, A/F frame, G grid, H falloff heatmap, Ctrl+Shift+P Command Palette, Ctrl+Z/Ctrl+Shift+Z undo/redo."
+          NOTES=$(printf '%s\n' \
+            "MatCAD ${TAG_NAME} — Qt 6.10.3 (PySide6) + C++20 + Vulkan 1.3 & DirectX 12 hybrid Maya/VS Code 3D studio." \
+            "" \
+            "Downloads:" \
+            "- **MatCAD.exe** — Standalone Windows executable (Vulkan 1.3 primary, DirectX 12 option; no Python install required)" \
+            "- **matcad-windows-x86_64.zip** — Windows bundle including MatCAD.exe + matcad_bench.exe" \
+            "- **matcad-linux-x86_64.tar.gz** — Standalone Linux executable + matcad_bench" \
+            "" \
+            "Controls: Alt+LMB orbit, Alt+MMB pan, Alt+RMB/Wheel zoom, LMB BVH pick, 1-4 shading modes, A/F frame, G grid, H falloff heatmap, Ctrl+Shift+P Command Palette, Ctrl+Z/Ctrl+Shift+Z undo/redo.")
 
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
