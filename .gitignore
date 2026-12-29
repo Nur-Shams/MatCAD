@@ -2,6 +2,8 @@
 /build/
 /dist/
 /out/
+/release-out/
+*.spec
 *.so
 *.pyd
 *.dll

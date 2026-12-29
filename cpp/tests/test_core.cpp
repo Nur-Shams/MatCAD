@@ -180,14 +180,15 @@ int test_io_and_async() {
     return 0;
 }
 
-int test_vulkan_render() {
-    if (!ViewportRenderer::is_backend_available(GraphicsBackend::Vulkan)) {
-        std::cout << "[SKIP] Vulkan adapter not available in environment\n";
+int test_gpu_backend(GraphicsBackend backend, const char* label) {
+    if (!ViewportRenderer::is_backend_available(backend)) {
+        std::cout << "[SKIP] " << label << " adapter not available in environment\n";
         return 0;
     }
-    ViewportRenderer renderer(320, 180, GraphicsBackend::Vulkan);
+    ViewportRenderer renderer(320, 180, backend);
     auto info = renderer.info();
-    std::cout << "[INFO] Vulkan adapter: " << info.adapter_name << " (Vulkan " << info.api_version << ")\n";
+    std::cout << "[INFO] " << label << " adapter: " << info.adapter_name
+              << " (" << info.backend_name << " " << info.api_version << ")\n";
 
     Scene scene = Scene::with_studio_showcase();
     RenderGraphConfig cfg;
@@ -229,8 +230,10 @@ int main() {
     std::cout << "[PASS] bvh + ops + undo\n";
     if (test_io_and_async() != 0) return 1;
     std::cout << "[PASS] io (OBJ/STL/GLB/async)\n";
-    if (test_vulkan_render() != 0) return 1;
+    if (test_gpu_backend(GraphicsBackend::Vulkan, "Vulkan") != 0) return 1;
     std::cout << "[PASS] vulkan_render + dirty_chunk_upload\n";
-    std::cout << "All MatCAD C++20 core & Vulkan tests passed!\n";
+    if (test_gpu_backend(GraphicsBackend::DirectX12, "DirectX 12") != 0) return 1;
+    std::cout << "[PASS] d3d12_render + dirty_chunk_upload\n";
+    std::cout << "All MatCAD C++20 core & GPU backend tests passed!\n";
     return 0;
 }

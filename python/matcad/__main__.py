@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
@@ -11,10 +12,32 @@ from . import _matcad_core
 from .main_window import MatCadMainWindow
 
 
+def resolve_shader_dir() -> str:
+    """Finds bundled SPIR-V and HLSL shaders both in dev checkouts and PyInstaller .exe bundles."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "shaders")
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "shaders")
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates.extend([
+        repo_root / "build" / "shaders",
+        repo_root / "shaders",
+        Path.cwd() / "build" / "shaders",
+        Path.cwd() / "shaders",
+    ])
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return ""
+
+
 def _run_headless_bench(preset: str, backend: str, screenshot: str | None) -> int:
-    session = _matcad_core.EngineSession(1280, 720, backend)
+    shader_dir = resolve_shader_dir()
+    session = _matcad_core.EngineSession(1280, 720, backend, shader_dir)
     info = session.backend_info()
-    print(f"=== MatCAD Python/C++20 Headless Benchmark ===")
+    print("=== MatCAD Python/C++20 Headless Benchmark ===")
     print(f"Backend: {info['backend_name']} {info['api_version']} ({info['adapter_name']})")
     session.load_preset(preset)
     _, w, h, stats = session.render_frame()
@@ -37,9 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--backend",
-        choices=["vulkan", "dx12", "auto"],
-        default="vulkan",
-        help="Graphics backend (default: vulkan; dx12 available on Windows)",
+        choices=["auto", "vulkan", "dx12"],
+        default="auto",
+        help="Graphics backend (default: auto = Vulkan primary, DirectX 12 fallback on Windows)",
     )
     parser.add_argument(
         "--preset",
@@ -76,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         backend=args.backend,
         preset=args.preset,
         startup_files=args.open,
+        shader_dir=resolve_shader_dir(),
     )
     window.show()
     window.viewport.render_now()

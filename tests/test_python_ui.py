@@ -13,6 +13,7 @@ from PySide6.QtCore import qVersion
 from PySide6.QtWidgets import QApplication
 
 from matcad import _matcad_core
+from matcad.__main__ import resolve_shader_dir
 from matcad.main_window import MatCadMainWindow
 
 
@@ -26,13 +27,14 @@ def test_qt_version_is_6_10_3():
     assert qVersion() == "6.10.3"
 
 
-def test_cpp_engine_session_vulkan_and_dirty_chunks(tmp_path: Path):
+def test_cpp_engine_session_gpu_and_dirty_chunks(tmp_path: Path):
     backends = _matcad_core.available_backends()
-    assert "vulkan" in backends
+    assert len(backends) >= 1
+    assert any(b in ("vulkan", "dx12") for b in backends)
 
-    session = _matcad_core.EngineSession(320, 180, "vulkan")
+    session = _matcad_core.EngineSession(320, 180, "auto", resolve_shader_dir())
     info = session.backend_info()
-    assert info["backend"] == "vulkan"
+    assert info["backend"] in ("vulkan", "dx12")
     assert info["adapter_name"]
 
     rgba, w, h, stats1 = session.render_frame()
@@ -59,7 +61,7 @@ def test_cpp_engine_session_vulkan_and_dirty_chunks(tmp_path: Path):
 
 
 def test_maya_vscode_mainwindow_qt_ui(qapp, tmp_path: Path):
-    win = MatCadMainWindow(backend="vulkan", preset="studio")
+    win = MatCadMainWindow(backend="auto", preset="studio", shader_dir=resolve_shader_dir())
     win.resize(1280, 720)
     win.show()
     qapp.processEvents()
