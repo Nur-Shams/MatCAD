@@ -1,4 +1,4 @@
-"""Automated pytest verification for MatCAD Qt 6.10.3 (PySide6) UI and C++20 Vulkan/DX12 bindings."""
+"""Automated pytest verification for MatCAD Qt 6.10.3 Modo/Maya UI and C++20 Vulkan/DX12 bindings."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from matcad import _matcad_core
 from matcad.__main__ import resolve_shader_dir
 from matcad.main_window import MatCadMainWindow
+from matcad.modo_tools import MODO_TOOL_TABS, all_modo_tools
 
 
 @pytest.fixture(scope="module")
@@ -25,6 +26,13 @@ def qapp():
 
 def test_qt_version_is_6_10_3():
     assert qVersion() == "6.10.3"
+
+
+def test_modo_tool_tabs_registry_complete():
+    tab_names = [name for name, _ in MODO_TOOL_TABS]
+    for expected in ("Basic", "Mesh Edit", "Vertex", "Edge", "Polygon", "Duplicate", "Deform", "Sculpt", "UV", "Snaps"):
+        assert expected in tab_names
+    assert len(all_modo_tools()) >= 60
 
 
 def test_cpp_engine_session_gpu_and_dirty_chunks(tmp_path: Path):
@@ -60,9 +68,9 @@ def test_cpp_engine_session_gpu_and_dirty_chunks(tmp_path: Path):
     assert ppm.exists() and ppm.stat().st_size > 1000
 
 
-def test_maya_vscode_mainwindow_qt_ui(qapp, tmp_path: Path):
+def test_modo_maya_mainwindow_qt_ui(qapp, tmp_path: Path):
     win = MatCadMainWindow(backend="auto", preset="studio", shader_dir=resolve_shader_dir())
-    win.resize(1280, 720)
+    win.resize(1366, 768)
     win.show()
     qapp.processEvents()
 
@@ -70,18 +78,20 @@ def test_maya_vscode_mainwindow_qt_ui(qapp, tmp_path: Path):
     assert stats["draw_calls"] == 4
     assert stats["triangles"] > 1000
 
-    # Switch shading modes, add primitive, verify Outliner updates
+    # Switch shading modes, apply Maya/Modo shader preset, activate planned & live Modo tools
     win._set_shading("clay")
     assert win.session.get_shading_mode() == "clay"
+    win._apply_shader_preset("maya_blinn")
+
     before = len(win.session.list_items())
     win._add_primitive("torus")
     assert len(win.session.list_items()) == before + 1
 
-    # Grab Qt window screenshot to verify the Maya + VS Code UI renders cleanly
+    # Grab Qt window screenshot to verify the compact Modo + Maya UI renders cleanly
     pixmap = win.grab()
     assert pixmap.width() >= 1000
     assert pixmap.height() >= 600
-    out_png = tmp_path / "matcad_ui.png"
+    out_png = tmp_path / "matcad_modo_ui.png"
     assert pixmap.save(str(out_png))
     assert out_png.exists() and out_png.stat().st_size > 5000
 

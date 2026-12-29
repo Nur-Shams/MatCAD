@@ -1,8 +1,8 @@
 # MatCAD
 
-A modern, high-performance, crash-resistant **3D direct-modeling DCC** inspired by **Foundry Modo**, **Autodesk Maya**, and **VS Code**, powered by a **C++20 core engine**, a **Qt 6.10.3 (`PySide6`) Python UI**, and a **Vulkan 1.3** real-time viewport with an optional **DirectX 12** backend on Windows.
+A modern, high-performance, crash-resistant **3D direct-modeling DCC** built as a **Foundry Modo UI clone** with a subtle **Autodesk Maya** blend (shader themes, Channel Box, and Viewport 2.0 clarity), powered by a **C++20 core engine**, **Qt 6.10.3 (`PySide6`)**, and a **Vulkan 1.3** real-time viewport with an optional **DirectX 12** backend on Windows.
 
-> **Mission:** Combine the speed and tactility of Modo's direct-modeling workflow (**Action Centers, Falloffs, Workplane, Tool Pipe, n-gon Sub-D**), the familiar workspace ergonomics of **Maya + VS Code** (Shelf, Outliner, Channel Box, Activity Bar, Command Palette, embedded Python Console), and the bare-metal performance of **C++20 + Vulkan / DirectX 12**.
+> **Mission:** Bring back the speed, compact minimal sizing, and direct-modeling ergonomics of **Foundry Modo** (**Layout Tabs, Modes Bar, 10-tab Tool Palette, Tool Properties, Tool Pipe, Shader Tree, Action Centers, Falloffs, Workplane**) blended with **Maya's** clean viewport & shader presets on a modern **C++20 + Vulkan 1.3 / DirectX 12** core.
 
 ---
 
@@ -10,7 +10,7 @@ A modern, high-performance, crash-resistant **3D direct-modeling DCC** inspired 
 
 | Layer | Technology | Why It Matters |
 |---|---|---|
-| **UI & Workspace Shell** | **Python + Qt 6.10.3 (`PySide6==6.10.3`)** | Maya-style Modeling Shelf, Outliner, and Channel Box / Attribute Editor paired with VS Code's Activity Bar, `Ctrl+Shift+P` Command Palette, dark theme, Output Log, and live Python Script Console. |
+| **UI & Workspace Shell** | **Python + Qt 6.10.3 (`PySide6==6.10.3`)** | Authentic **Modo UI clone** with minimal DCC sizing (`10–11px` fonts, compact `19–22px` tabs & buttons): Top Layout Switcher, Modes Bar, 10-tab Left Tool Palette + Tool Properties, Items / Shader Tree / Properties / Tool Pipe / Lists right docks, and Maya+Modo shader presets. |
 | **Core Modeling & Geometry** | **C++20 (`matcad_core`)** + `pybind11` | Native speed for n-gon Half-Edge topology (`SlotMap` generational handles—zero dangling pointers), linear BLAS/TLAS BVH picking, Tool Pipe, delta undo/redo, and multithreaded OBJ/STL/glTF I/O. |
 | **Primary Viewport GPU API** | **Vulkan 1.3** (GLSL 450 -> SPIR-V) | Cross-platform HDR (`R16G16B16A16_SFLOAT`) forward PBR + Modo Clay + n-gon wireframe + infinite Workplane grid + ACES Filmic tonemap, hardware GPU instancing, and 256-vertex dirty-chunk partial uploads. |
 | **Optional Windows GPU API** | **DirectX 12** (HLSL 5.1) | Runtime-selectable `--backend dx12` (or via Shelf / Status Bar / `Ctrl+Shift+P`) with 1-to-1 shader and render-graph parity on Windows. |

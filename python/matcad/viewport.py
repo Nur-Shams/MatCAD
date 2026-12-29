@@ -1,4 +1,4 @@
-"""Qt 6.10.3 Vulkan / DirectX 12 3D Viewport Widget with Maya/Modo navigation and HUD overlay."""
+"""Qt 6.10.3 Vulkan / DirectX 12 3D Viewport Widget with Modo/Maya navigation and minimal GL HUD."""
 
 from __future__ import annotations
 
@@ -38,13 +38,16 @@ class ViewportWidget(QWidget):
         self._last_stats: dict[str, Any] = {}
         self._last_pick_ms: float = 0.0
         self._smoothed_fps: float = 60.0
-        self._last_render_ts = time.perf_counter()
+        self._active_tool_label: str = "None (Select)"
 
-        # Coalesced repaint timer (~60Hz max) so resizing/orbiting stays silky smooth.
         self._frame_timer = QTimer(self)
         self._frame_timer.setInterval(16)
         self._frame_timer.timeout.connect(self._tick)
         self._frame_timer.start()
+
+    def set_active_tool_label(self, label: str) -> None:
+        self._active_tool_label = label
+        self.update()
 
     def request_render(self) -> None:
         self._dirty = True
@@ -87,7 +90,7 @@ class ViewportWidget(QWidget):
         mods = event.modifiers()
         btn = event.button()
 
-        # Maya / Modo Alt+Mouse viewport navigation
+        # Modo & Maya Alt+Mouse navigation
         if mods & Qt.KeyboardModifier.AltModifier:
             if btn == Qt.MouseButton.LeftButton and (mods & Qt.KeyboardModifier.ShiftModifier):
                 self._drag_mode = "pan"
@@ -105,7 +108,7 @@ class ViewportWidget(QWidget):
             event.accept()
             return
 
-        # LMB click -> C++ BLAS/TLAS ray pick (Shift+LMB additive multi-select)
+        # LMB click -> C++ BLAS/TLAS ray pick (Shift+LMB additive)
         if btn == Qt.MouseButton.LeftButton:
             w = max(float(self.width()), 1.0)
             h = max(float(self.height()), 1.0)
@@ -183,55 +186,55 @@ class ViewportWidget(QWidget):
         if self._last_qimage is not None and not self._last_qimage.isNull():
             painter.drawImage(self.rect(), self._last_qimage)
         else:
-            painter.fillRect(self.rect(), QColor(24, 26, 31))
+            painter.fillRect(self.rect(), QColor(36, 39, 45))
 
-        self._draw_viewport_hud(painter)
+        self._draw_modo_maya_hud(painter)
         painter.end()
 
-    def _draw_viewport_hud(self, painter: QPainter) -> None:
-        info = self._session.backend_info()
-        backend_label = f"{info.get('backend_name', 'Vulkan').upper()} {info.get('api_version', '')}"
-        shading = self._session.get_shading_mode().replace("_", " + ").upper()
+    def _draw_modo_maya_hud(self, painter: QPainter) -> None:
+        # Minimal Maya/Modo bottom-left XYZ orientation triad
+        ox, oy = 32, self.height() - 32
+        axis_font = QFont("Segoe UI", 8)
+        axis_font.setBold(True)
+        painter.setFont(axis_font)
+        for dx, dy, col, lbl in [
+            (20, 0, QColor(225, 76, 70), "X"),
+            (0, -20, QColor(98, 200, 92), "Y"),
+            (-12, 10, QColor(78, 148, 232), "Z"),
+        ]:
+            painter.setPen(QPen(col, 1.6))
+            painter.drawLine(ox, oy, ox + dx, oy + dy)
+            painter.drawText(ox + dx + (3 if dx >= 0 else -10), oy + dy + 3, lbl)
 
-        # Top-left Maya/VS Code Viewport Pill
-        pill_text = f"  {backend_label}  |  persp  |  {shading}  "
-        font_pill = QFont("Inter", 9)
-        font_pill.setBold(True)
-        painter.setFont(font_pill)
-        fm = painter.fontMetrics()
-        pw = fm.horizontalAdvance(pill_text) + 12
-        ph = 24
-        pill_rect = QRect(12, 10, pw, ph)
-        painter.setPen(QPen(QColor(80, 84, 92, 180), 1))
-        painter.setBrush(QColor(24, 24, 28, 200))
-        painter.drawRoundedRect(pill_rect, 4, 4)
+        # Bottom-left minimal active tool label next to XYZ triad (never overlaps GL HUD)
+        hint_font = QFont("Segoe UI", 8.5)
+        painter.setFont(hint_font)
+        painter.setPen(QColor(180, 188, 200, 215))
+        painter.drawText(66, self.height() - 12, f"Tool: {self._active_tool_label}")
 
-        painter.setPen(QColor(245, 138, 46))
-        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, pill_text)
-
-        # Bottom-left Maya Heads-Up Display (Telemetry)
+        # Authentic Modo bottom-right minimal GL Telemetry readout
         s = self._last_stats
         if s:
-            hud_lines = [
-                f"FPS: {s.get('fps', 0.0):.1f}  ({s.get('frame_time_ms', 0.0):.1f} ms | CPU {s.get('cpu_prep_ms', 0.0):.2f} ms)",
-                f"Tris: {s.get('triangles', 0):,} / {s.get('triangles_total', 0):,}   Draws: {s.get('draw_calls', 0)}",
-                f"Instances: {s.get('visible_instances', 0)}/{s.get('total_instances', 0)} visible   Culled: {s.get('culled_instances', 0)}",
-                f"GPU Sync: {s.get('dirty_chunks_uploaded', 0)} dirty chunks ({s.get('dirty_bytes_uploaded', 0):,} B)   Pick: {self._last_pick_ms:.2f} ms",
-                "Nav: Alt+LMB Orbit | Alt+MMB Pan | Alt+RMB/Wheel Zoom | LMB Pick | Ctrl+Shift+P Commands",
+            info = self._session.backend_info()
+            api = f"{info.get('backend_name', 'Vulkan')} {info.get('api_version', '')}"
+            sel = self._session.selection_counts()
+            lines = [
+                f"GL: {s.get('triangles', 0):,} / {s.get('triangles_total', 0):,} tris  |  {s.get('draw_calls', 0)} draws  |  {s.get('visible_instances', 0)}/{s.get('total_instances', 0)} inst",
+                f"{api}  |  {s.get('fps', 0.0):.1f} FPS ({s.get('frame_time_ms', 0.0):.1f} ms)  |  Sel: {sel['vertices']}v {sel['edges']}e {sel['faces']}f  |  Pick: {self._last_pick_ms:.2f} ms",
             ]
-            font_hud = QFont("JetBrains Mono", 9)
-            painter.setFont(font_hud)
-            hfm = painter.fontMetrics()
-            line_h = hfm.height() + 2
-            max_w = max(hfm.horizontalAdvance(line) for line in hud_lines) + 18
-            box_h = line_h * len(hud_lines) + 12
-            box = QRect(12, self.height() - box_h - 12, max_w, box_h)
-            painter.setPen(QPen(QColor(68, 72, 80, 170), 1))
-            painter.setBrush(QColor(20, 21, 24, 195))
-            painter.drawRoundedRect(box, 4, 4)
+            hud_font = QFont("JetBrains Mono", 8.5)
+            painter.setFont(hud_font)
+            fm = painter.fontMetrics()
+            lh = fm.height() + 1
+            w = max(fm.horizontalAdvance(t) for t in lines) + 14
+            h = lh * len(lines) + 8
+            box = QRect(self.width() - w - 10, self.height() - h - 8, w, h)
+            painter.setPen(QPen(QColor(72, 75, 84, 150), 1))
+            painter.setBrush(QColor(24, 25, 29, 175))
+            painter.drawRoundedRect(box, 3, 3)
 
-            y = box.top() + 6 + hfm.ascent()
-            for idx, line in enumerate(hud_lines):
-                painter.setPen(QColor(150, 160, 174) if idx == len(hud_lines) - 1 else QColor(220, 224, 232))
-                painter.drawText(box.left() + 9, y, line)
-                y += line_h
+            y = box.top() + 4 + fm.ascent()
+            for idx, line in enumerate(lines):
+                painter.setPen(QColor(225, 228, 234) if idx == 0 else QColor(168, 176, 190))
+                painter.drawText(box.left() + 7, y, line)
+                y += lh
