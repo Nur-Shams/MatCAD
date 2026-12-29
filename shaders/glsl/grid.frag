@@ -5,13 +5,16 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 camera_pos_exposure;
     vec4 key_light_dir_intensity;
     vec4 key_light_color_mode;
+    vec4 grid_params_0; // minor, major, macro, finite_extent
+    vec4 grid_params_1; // infinite_flag, fade_dist, opacity, show_axes
 } frame;
 
 layout(location = 0) in vec2 in_world_xz;
 layout(location = 0) out vec4 out_color;
 
 float grid_line(vec2 coord, float spacing) {
-    vec2 scaled = coord / spacing;
+    float s = max(spacing, 1e-4);
+    vec2 scaled = coord / s;
     vec2 deriv = fwidth(scaled);
     vec2 grid = abs(fract(scaled - 0.5) - 0.5) / max(deriv, vec2(1e-4));
     float line = min(grid.x, grid.y);
@@ -19,23 +22,45 @@ float grid_line(vec2 coord, float spacing) {
 }
 
 void main() {
-    float minor = grid_line(in_world_xz, 0.25) * 0.20;
-    float major = grid_line(in_world_xz, 1.0) * 0.42;
-    float macro_line = grid_line(in_world_xz, 10.0) * 0.58;
-    float alpha_grid = max(max(minor, major), macro_line);
+    float minor_sp = frame.grid_params_0.x;
+    float major_sp = frame.grid_params_0.y;
+    float macro_sp = frame.grid_params_0.z;
+    float extent = max(frame.grid_params_0.w, 1.0);
+    bool is_infinite = frame.grid_params_1.x > 0.5;
+    float fade_dist = max(frame.grid_params_1.y, 5.0);
+    float opacity = clamp(frame.grid_params_1.z, 0.05, 1.0);
+    bool show_axes = frame.grid_params_1.w > 0.5;
 
-    float dist = length(in_world_xz - frame.camera_pos_exposure.xz);
-    float fade = clamp(1.0 - dist / 140.0, 0.0, 1.0);
-    float fade_smooth = fade * fade;
+    float minor = grid_line(in_world_xz, minor_sp) * 0.22;
+    float major = grid_line(in_world_xz, major_sp) * 0.46;
+    float macro_l = grid_line(in_world_xz, macro_sp) * 0.62;
+    float alpha_grid = max(max(minor, major), macro_l);
 
-    vec3 color = vec3(0.34, 0.37, 0.42);
-    float x_axis = 1.0 - min(abs(in_world_xz.y) / max(fwidth(in_world_xz.y) * 1.35, 1e-4), 1.0);
-    float z_axis = 1.0 - min(abs(in_world_xz.x) / max(fwidth(in_world_xz.x) * 1.35, 1e-4), 1.0);
+    float fade_smooth = 1.0;
+    if (is_infinite) {
+        float dist = length(in_world_xz - frame.camera_pos_exposure.xz);
+        float fade = clamp(1.0 - dist / fade_dist, 0.0, 1.0);
+        fade_smooth = fade * fade;
+    } else {
+        // Crisp outer boundary frame for finite Maya/Modo grid
+        vec2 edge_d = abs(abs(in_world_xz) - vec2(extent));
+        vec2 fw = max(fwidth(in_world_xz), vec2(1e-4));
+        float bx = 1.0 - min(edge_d.x / (fw.x * 1.4), 1.0);
+        float bz = 1.0 - min(edge_d.y / (fw.y * 1.4), 1.0);
+        alpha_grid = max(alpha_grid, max(bx, bz) * 0.72);
+    }
 
-    color = mix(color, vec3(0.88, 0.24, 0.22), x_axis);
-    color = mix(color, vec3(0.22, 0.50, 0.90), z_axis);
+    vec3 color = vec3(0.36, 0.40, 0.46);
+    float axis_alpha = 0.0;
+    if (show_axes) {
+        float x_axis = 1.0 - min(abs(in_world_xz.y) / max(fwidth(in_world_xz.y) * 1.35, 1e-4), 1.0);
+        float z_axis = 1.0 - min(abs(in_world_xz.x) / max(fwidth(in_world_xz.x) * 1.35, 1e-4), 1.0);
+        color = mix(color, vec3(0.88, 0.24, 0.22), x_axis);
+        color = mix(color, vec3(0.22, 0.50, 0.90), z_axis);
+        axis_alpha = max(x_axis, z_axis) * 0.92;
+    }
 
-    float final_alpha = max(alpha_grid, max(x_axis, z_axis) * 0.90) * fade_smooth;
+    float final_alpha = max(alpha_grid, axis_alpha) * fade_smooth * opacity;
     if (final_alpha < 0.01) discard;
     out_color = vec4(color, final_alpha);
 }

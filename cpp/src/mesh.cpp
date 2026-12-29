@@ -42,22 +42,20 @@ DirtyChunkUpdate RenderMeshData::update_dirty_chunks(const HalfEdgeMesh& mesh) {
 
     for (VertexId vid : mesh.dirty_vertices) {
         const Vertex* v = mesh.vertices.get(vid);
-        if (!v) continue;
+        if (!v || vid.index >= vertex_to_corners.size()) continue;
         auto arr = v->position.to_array();
-        if (auto it = vertex_to_corners.find(vid); it != vertex_to_corners.end()) {
-            for (uint32_t c_idx : it->second) {
-                positions[c_idx] = arr;
-                dirty_v_chunks.insert(c_idx / kDirtyChunkSize);
-            }
+        for (uint32_t c_idx : vertex_to_corners[vid.index]) {
+            positions[c_idx] = arr;
+            dirty_v_chunks.insert(c_idx / kDirtyChunkSize);
         }
-        if (auto it = vertex_to_wire.find(vid); it != vertex_to_wire.end()) {
-            for (uint32_t w_idx : it->second) {
+        if (vid.index < vertex_to_wire.size()) {
+            for (uint32_t w_idx : vertex_to_wire[vid.index]) {
                 wireframe_positions[w_idx] = arr;
                 dirty_w_chunks.insert(w_idx / kDirtyChunkSize);
             }
         }
-        if (auto it = vertex_to_triangles.find(vid); it != vertex_to_triangles.end()) {
-            for (uint32_t ti : it->second) {
+        if (vid.index < vertex_to_triangles.size()) {
+            for (uint32_t ti : vertex_to_triangles[vid.index]) {
                 affected_tris.insert(ti);
             }
         }
@@ -83,16 +81,16 @@ DirtyChunkUpdate RenderMeshData::update_dirty_chunks(const HalfEdgeMesh& mesh) {
     }
 
     for (VertexId vid : affected_verts) {
-        auto cit = vertex_to_corners.find(vid);
-        auto tit = vertex_to_triangles.find(vid);
-        if (cit == vertex_to_corners.end() || tit == vertex_to_triangles.end()) continue;
-        for (uint32_t c_idx : cit->second) {
+        if (vid.index >= vertex_to_corners.size() || vid.index >= vertex_to_triangles.size()) continue;
+        const auto& corners = vertex_to_corners[vid.index];
+        const auto& inc_tris = vertex_to_triangles[vid.index];
+        for (uint32_t c_idx : corners) {
             uint32_t owner_ti = corner_to_triangle[c_idx];
             Vec3 fn_unit = (owner_ti < triangle_normals.size()) ? triangle_normals[owner_ti] : Vec3::unit_y();
             Vec3 out_n = Vec3::unit_y();
             if (fn_unit.length_squared() > 0.5f) {
                 Vec3 sum = Vec3::zero();
-                for (uint32_t ti : tit->second) {
+                for (uint32_t ti : inc_tris) {
                     if (ti < triangle_normals.size()) {
                         Vec3 other = triangle_normals[ti];
                         if (other.length_squared() > 0.5f && fn_unit.dot(other) >= kSmoothCosThreshold) {
@@ -133,8 +131,7 @@ void RenderMeshData::update_positions_in_place(const HalfEdgeMesh& mesh) {
         }
     }
 
-    std::unordered_map<VertexId, std::vector<Vec3>> incident;
-    incident.reserve(mesh.vertices.size());
+    std::vector<std::vector<Vec3>> incident(mesh.vertices.slot_count());
     triangle_normals.clear();
     size_t tri_count = indices.size() / 3;
     triangle_normals.reserve(tri_count);
@@ -149,9 +146,9 @@ void RenderMeshData::update_positions_in_place(const HalfEdgeMesh& mesh) {
         Vec3 n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
         triangle_normals.push_back(n);
         if (n.length_squared() > 0.5f) {
-            incident[corner_vertices[i0]].push_back(n);
-            incident[corner_vertices[i1]].push_back(n);
-            incident[corner_vertices[i2]].push_back(n);
+            incident[corner_vertices[i0].index].push_back(n);
+            incident[corner_vertices[i1].index].push_back(n);
+            incident[corner_vertices[i2].index].push_back(n);
         }
     }
 
@@ -159,12 +156,12 @@ void RenderMeshData::update_positions_in_place(const HalfEdgeMesh& mesh) {
         Vec3 fn_unit = triangle_normals[ti];
         for (size_t k = 0; k < 3; ++k) {
             uint32_t idx = indices[ti * 3 + k];
-            VertexId vid = corner_vertices[idx];
+            uint32_t v_idx = corner_vertices[idx].index;
             Vec3 out_n = Vec3::unit_y();
             if (fn_unit.length_squared() > 0.5f) {
                 Vec3 sum = Vec3::zero();
-                if (auto it = incident.find(vid); it != incident.end()) {
-                    for (const Vec3& other : it->second) {
+                if (v_idx < incident.size()) {
+                    for (const Vec3& other : incident[v_idx]) {
                         if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
                     }
                 }
@@ -459,14 +456,14 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
     data.wireframe_vertices.reserve(edges.size() * 2);
     data.triangle_normals.reserve(tri_cap);
     data.corner_to_triangle.reserve(corner_cap);
-    data.vertex_to_corners.reserve(vertices.size());
-    data.vertex_to_wire.reserve(vertices.size());
-    data.vertex_to_triangles.reserve(vertices.size());
+    size_t v_slots = vertices.slot_count();
+    size_t f_slots = faces.slot_count();
+    data.vertex_to_corners.resize(v_slots);
+    data.vertex_to_wire.resize(v_slots);
+    data.vertex_to_triangles.resize(v_slots);
 
-    std::unordered_map<FaceId, Vec3> face_normals;
-    face_normals.reserve(faces.size());
-    std::unordered_map<VertexId, std::vector<Vec3>> vertex_face_normals;
-    vertex_face_normals.reserve(vertices.size());
+    std::vector<Vec3> face_normals(f_slots, Vec3::unit_y());
+    std::vector<std::vector<Vec3>> vertex_face_normals(v_slots);
     std::vector<VertexId> verts_scratch;
     verts_scratch.reserve(8);
 
@@ -492,9 +489,9 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
             raw_n.z += (c.x - nx.x) * (c.y + nx.y);
         }
         Vec3 unit_n = (raw_n.length_squared() > 1.0e-12f) ? raw_n.normalized() : Vec3::unit_y();
-        face_normals[face_id] = unit_n;
+        face_normals[face_id.index] = unit_n;
         for (VertexId vid : verts_scratch) {
-            vertex_face_normals[vid].push_back(unit_n);
+            vertex_face_normals[vid.index].push_back(unit_n);
         }
 
         uint32_t base = static_cast<uint32_t>(data.positions.size());
@@ -508,7 +505,7 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
             data.corner_vertices.push_back(vid);
             data.normals.push_back(unit_n.to_array());
             data.uvs.push_back({0.0f, 0.0f});
-            data.vertex_to_corners[vid].push_back(corner_idx);
+            data.vertex_to_corners[vid.index].push_back(corner_idx);
             data.corner_to_triangle.push_back(first_tri);
         }
 
@@ -522,27 +519,24 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
             data.indices.push_back(i2);
             data.triangle_faces.push_back(face_id);
             data.triangle_normals.push_back(unit_n);
-            data.vertex_to_triangles[data.corner_vertices[i0]].push_back(ti);
-            data.vertex_to_triangles[data.corner_vertices[i1]].push_back(ti);
-            data.vertex_to_triangles[data.corner_vertices[i2]].push_back(ti);
+            data.vertex_to_triangles[data.corner_vertices[i0].index].push_back(ti);
+            data.vertex_to_triangles[data.corner_vertices[i1].index].push_back(ti);
+            data.vertex_to_triangles[data.corner_vertices[i2].index].push_back(ti);
         }
     });
 
     size_t tri_count = data.indices.size() / 3;
     for (size_t ti = 0; ti < tri_count; ++ti) {
-        auto fn_it = face_normals.find(data.triangle_faces[ti]);
-        Vec3 fn_unit = (fn_it != face_normals.end()) ? fn_it->second : Vec3::unit_y();
+        Vec3 fn_unit = face_normals[data.triangle_faces[ti].index];
         for (size_t k = 0; k < 3; ++k) {
             uint32_t idx = data.indices[ti * 3 + k];
-            VertexId vid = data.corner_vertices[idx];
-            if (auto it = vertex_face_normals.find(vid); it != vertex_face_normals.end()) {
-                Vec3 sum = Vec3::zero();
-                for (const Vec3& other : it->second) {
-                    if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
-                }
-                if (sum.length_squared() > 1.0e-12f) {
-                    data.normals[idx] = sum.normalized().to_array();
-                }
+            const auto& list = vertex_face_normals[data.corner_vertices[idx].index];
+            Vec3 sum = Vec3::zero();
+            for (const Vec3& other : list) {
+                if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
+            }
+            if (sum.length_squared() > 1.0e-12f) {
+                data.normals[idx] = sum.normalized().to_array();
             }
         }
     }
@@ -560,8 +554,8 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
         data.wireframe_positions.push_back(vertices[b].position.to_array());
         data.wireframe_vertices.push_back(a);
         data.wireframe_vertices.push_back(b);
-        data.vertex_to_wire[a].push_back(wa);
-        data.vertex_to_wire[b].push_back(wb);
+        data.vertex_to_wire[a.index].push_back(wa);
+        data.vertex_to_wire[b.index].push_back(wb);
     });
 
     return data;

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from . import _matcad_core
+from . import __version__, _matcad_core
 from .main_window import MatCadMainWindow
+from .splash import MatCadSplashScreen
 
 
 def resolve_shader_dir() -> str:
@@ -61,8 +63,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--backend",
         choices=["auto", "vulkan", "dx12"],
-        default="auto",
-        help="Graphics backend (default: auto = Vulkan primary, DirectX 12 fallback on Windows)",
+        default=None,
+        help="Override Graphics backend (default: saved Preferences or auto)",
     )
     parser.add_argument(
         "--preset",
@@ -77,6 +79,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Mesh file(s) (.obj/.stl/.gltf/.glb) to import on startup",
     )
     parser.add_argument(
+        "--no-splash",
+        action="store_true",
+        help="Skip startup splash screen",
+    )
+    parser.add_argument(
         "--headless-bench",
         action="store_true",
         help="Run headless GPU render benchmark without opening the Qt window",
@@ -89,20 +96,41 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.headless_bench:
-        return _run_headless_bench(args.preset, args.backend, args.screenshot)
+        return _run_headless_bench(args.preset, args.backend or "auto", args.screenshot)
 
     app = QApplication(sys.argv)
     app.setApplicationName("MatCAD")
     app.setOrganizationName("MatCAD")
+
+    use_splash = (
+        not args.no_splash
+        and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+    )
+    splash: MatCadSplashScreen | None = None
+    if use_splash:
+        splash = MatCadSplashScreen(version=__version__)
+        splash.show()
+        splash.set_progress(0.18, "Loading Qt 6.10.3 Modo/Maya Studio & Preferences...")
+
+    def _on_progress(frac: float, msg: str) -> None:
+        if splash is not None:
+            splash.set_progress(frac, msg)
 
     window = MatCadMainWindow(
         backend=args.backend,
         preset=args.preset,
         startup_files=args.open,
         shader_dir=resolve_shader_dir(),
+        progress_cb=_on_progress,
     )
+    if splash is not None:
+        splash.set_progress(0.92, "Warming Vulkan 1.3 / DirectX 12 VRAM Viewport...")
     window.show()
-    window.viewport.render_now()
+    window.render_visible_viewports()
+    if splash is not None:
+        splash.set_progress(1.0, "Ready.")
+        splash.close()
+        splash.deleteLater()
     return app.exec()
 
 

@@ -10,6 +10,7 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -95,6 +96,37 @@ FalloffKind parse_falloff_kind(const std::string& name) {
     return FalloffKind::None;
 }
 
+CameraViewType parse_view_type(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower == "top") return CameraViewType::Top;
+    if (lower == "bottom") return CameraViewType::Bottom;
+    if (lower == "front") return CameraViewType::Front;
+    if (lower == "back") return CameraViewType::Back;
+    if (lower == "right") return CameraViewType::Right;
+    if (lower == "left") return CameraViewType::Left;
+    return CameraViewType::Perspective;
+}
+
+std::string view_type_to_str(CameraViewType t) {
+    switch (t) {
+        case CameraViewType::Perspective: return "perspective";
+        case CameraViewType::Top: return "top";
+        case CameraViewType::Bottom: return "bottom";
+        case CameraViewType::Front: return "front";
+        case CameraViewType::Back: return "back";
+        case CameraViewType::Right: return "right";
+        case CameraViewType::Left: return "left";
+    }
+    return "perspective";
+}
+
+struct ViewportPaneState {
+    OrbitCamera camera;
+    ShadingMode shading = ShadingMode::Pbr;
+    bool show_grid = true;
+};
+
 py::dict stats_to_dict(const RenderStats& s) {
     py::dict d;
     d["triangles_total"] = s.triangles_total;
@@ -130,6 +162,7 @@ public:
         d["adapter_name"] = bi.adapter_name;
         d["api_version"] = bi.api_version;
         d["is_software"] = bi.is_software;
+        d["device_local_vram"] = bi.device_local_vram;
         return d;
     }
 
@@ -163,6 +196,7 @@ public:
         falloff_dirty_ = true;
         overlay_dirty_ = true;
         renderer_.clear_scene_cache();
+        reset_panes();
     }
 
     uint64_t add_primitive(const std::string& kind) {
@@ -301,34 +335,100 @@ public:
         }
     }
 
-    void camera_orbit(float dx, float dy) { scene_.camera.orbit(dx, dy); }
-    void camera_pan(float dx, float dy) { scene_.camera.pan(dx, dy); }
-    void camera_zoom(float delta) { scene_.camera.zoom(delta); }
-
-    void frame_scene() {
-        Aabb b = scene_.visible_bounds();
-        if (!b.is_empty()) scene_.camera.frame_bounds(b);
+    ViewportPaneState& pane_ref(int pane_id) {
+        size_t idx = static_cast<size_t>(std::clamp(pane_id, 0, 3));
+        return panes_[idx];
     }
 
-    void frame_selected() {
+    const ViewportPaneState& pane_ref(int pane_id) const {
+        size_t idx = static_cast<size_t>(std::clamp(pane_id, 0, 3));
+        return panes_[idx];
+    }
+
+    void camera_orbit(float dx, float dy) { pane_camera_orbit(0, dx, dy); }
+    void camera_pan(float dx, float dy) { pane_camera_pan(0, dx, dy); }
+    void camera_zoom(float delta) { pane_camera_zoom(0, delta); }
+
+    void pane_camera_orbit(int pane_id, float dx, float dy) {
+        auto& p = pane_ref(pane_id);
+        p.camera.orbit(dx, dy);
+        if (pane_id == 0) scene_.camera = p.camera;
+    }
+    void pane_camera_pan(int pane_id, float dx, float dy) {
+        auto& p = pane_ref(pane_id);
+        p.camera.pan(dx, dy);
+        if (pane_id == 0) scene_.camera = p.camera;
+    }
+    void pane_camera_zoom(int pane_id, float delta) {
+        auto& p = pane_ref(pane_id);
+        p.camera.zoom(delta);
+        if (pane_id == 0) scene_.camera = p.camera;
+    }
+
+    void set_pane_view(int pane_id, const std::string& view_name) {
+        auto& p = pane_ref(pane_id);
+        p.camera.set_view_type(parse_view_type(view_name));
+        if (pane_id == 0) scene_.camera = p.camera;
+    }
+
+    std::string get_pane_view(int pane_id) const {
+        return view_type_to_str(pane_ref(pane_id).camera.view_type);
+    }
+
+    void set_pane_shading(int pane_id, const std::string& mode) {
+        auto& p = pane_ref(pane_id);
+        p.shading = parse_shading(mode);
+        if (pane_id == 0) scene_.shading_mode = p.shading;
+    }
+
+    std::string get_pane_shading(int pane_id) const {
+        return shading_to_str(pane_ref(pane_id).shading);
+    }
+
+    void set_pane_grid(int pane_id, bool show) {
+        pane_ref(pane_id).show_grid = show;
+        if (pane_id == 0) render_cfg_.show_grid = show;
+    }
+
+    bool get_pane_grid(int pane_id) const {
+        return pane_ref(pane_id).show_grid;
+    }
+
+    void frame_scene() { pane_frame_scene(0); }
+
+    void pane_frame_scene(int pane_id) {
+        Aabb b = scene_.visible_bounds();
+        if (!b.is_empty()) {
+            auto& p = pane_ref(pane_id);
+            p.camera.frame_bounds(b);
+            if (pane_id == 0) scene_.camera = p.camera;
+        }
+    }
+
+    void frame_selected() { pane_frame_selected(0); }
+
+    void pane_frame_selected(int pane_id) {
         if (selected_instance_) {
             if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
                 if (const HalfEdgeMesh* m = scene_.meshes.get(inst->mesh)) {
-                    scene_.camera.frame_bounds(m->bounds().transform(inst->transform.to_matrix()));
+                    auto& p = pane_ref(pane_id);
+                    p.camera.frame_bounds(m->bounds().transform(inst->transform.to_matrix()));
+                    if (pane_id == 0) scene_.camera = p.camera;
                     return;
                 }
             }
         }
-        frame_scene();
+        pane_frame_scene(pane_id);
     }
 
-    void set_shading_mode(const std::string& mode) { scene_.shading_mode = parse_shading(mode); }
-    std::string get_shading_mode() const { return shading_to_str(scene_.shading_mode); }
+    void set_shading_mode(const std::string& mode) { set_pane_shading(0, mode); }
+    std::string get_shading_mode() const { return get_pane_shading(0); }
 
     void set_render_flags(bool show_grid, bool depth_prepass, bool frustum_culling,
                           bool show_heatmap, float exposure) {
         bool heat_changed = (render_cfg_.show_falloff_heatmap != show_heatmap);
         render_cfg_.show_grid = show_grid;
+        panes_[0].show_grid = show_grid;
         render_cfg_.depth_prepass = depth_prepass;
         render_cfg_.frustum_culling = frustum_culling;
         render_cfg_.show_falloff_heatmap = show_heatmap;
@@ -343,7 +443,50 @@ public:
         d["frustum_culling"] = render_cfg_.frustum_culling;
         d["show_heatmap"] = render_cfg_.show_falloff_heatmap;
         d["exposure"] = render_cfg_.exposure;
+        d["hdr_tonemap"] = render_cfg_.hdr_tonemap;
         return d;
+    }
+
+    void set_hdr_tonemap(bool enabled) { render_cfg_.hdr_tonemap = enabled; }
+    bool get_hdr_tonemap() const { return render_cfg_.hdr_tonemap; }
+
+    void set_grid_settings(bool infinite, float extent, float minor_spacing,
+                           float major_spacing, float macro_spacing,
+                           float fade_distance, float opacity, bool show_axes) {
+        render_cfg_.grid.infinite = infinite;
+        render_cfg_.grid.extent = std::clamp(extent, 1.0f, 500.0f);
+        render_cfg_.grid.minor_spacing = std::clamp(minor_spacing, 0.01f, 100.0f);
+        render_cfg_.grid.major_spacing = std::clamp(major_spacing, 0.05f, 500.0f);
+        render_cfg_.grid.macro_spacing = std::clamp(macro_spacing, 0.5f, 1000.0f);
+        render_cfg_.grid.fade_distance = std::clamp(fade_distance, 5.0f, 2000.0f);
+        render_cfg_.grid.opacity = std::clamp(opacity, 0.05f, 1.0f);
+        render_cfg_.grid.show_axes = show_axes;
+    }
+
+    py::dict get_grid_settings() const {
+        py::dict d;
+        d["infinite"] = render_cfg_.grid.infinite;
+        d["extent"] = render_cfg_.grid.extent;
+        d["minor_spacing"] = render_cfg_.grid.minor_spacing;
+        d["major_spacing"] = render_cfg_.grid.major_spacing;
+        d["macro_spacing"] = render_cfg_.grid.macro_spacing;
+        d["fade_distance"] = render_cfg_.grid.fade_distance;
+        d["opacity"] = render_cfg_.grid.opacity;
+        d["show_axes"] = render_cfg_.grid.show_axes;
+        return d;
+    }
+
+    void set_viewport_bg(float r, float g, float b) {
+        render_cfg_.bg_color = {
+            std::clamp(r, 0.0f, 1.0f),
+            std::clamp(g, 0.0f, 1.0f),
+            std::clamp(b, 0.0f, 1.0f),
+            1.0f,
+        };
+    }
+
+    std::array<float, 3> get_viewport_bg() const {
+        return {render_cfg_.bg_color[0], render_cfg_.bg_color[1], render_cfg_.bg_color[2]};
     }
 
     void set_selection_mode(const std::string& mode) {
@@ -375,10 +518,15 @@ public:
     }
 
     py::dict pick_at(float ndc_x, float ndc_y, bool additive) {
+        float aspect = static_cast<float>(renderer_.width()) / static_cast<float>(std::max(renderer_.height(), 1u));
+        return pane_pick_at(0, ndc_x, ndc_y, aspect, additive);
+    }
+
+    py::dict pane_pick_at(int pane_id, float ndc_x, float ndc_y, float aspect, bool additive) {
         auto t0 = std::chrono::steady_clock::now();
         ensure_tlas();
-        float aspect = static_cast<float>(renderer_.width()) / static_cast<float>(std::max(renderer_.height(), 1u));
-        auto ray = scene_.camera.screen_ray(ndc_x, ndc_y, aspect);
+        float safe_aspect = std::max(aspect, 0.05f);
+        auto ray = pane_ref(pane_id).camera.screen_ray(ndc_x, ndc_y, safe_aspect);
         py::dict out;
         out["hit"] = false;
         out["pick_ms"] = 0.0f;
@@ -572,6 +720,25 @@ public:
     }
 
     py::tuple render_frame() {
+        return render_pane(0, renderer_.width(), renderer_.height());
+    }
+
+    py::tuple render_pane(int pane_id, uint32_t width, uint32_t height) {
+        uint32_t w = std::max(width, 1u);
+        uint32_t h = std::max(height, 1u);
+        if (renderer_.width() != w || renderer_.height() != h) {
+            renderer_.resize(w, h);
+        }
+
+        auto& pane = pane_ref(pane_id);
+        OrbitCamera prev_cam = scene_.camera;
+        ShadingMode prev_shading = scene_.shading_mode;
+        bool prev_grid = render_cfg_.show_grid;
+
+        scene_.camera = pane.camera;
+        scene_.shading_mode = pane.shading;
+        render_cfg_.show_grid = pane.show_grid;
+
         if (overlay_dirty_ || !mesh_selection_.vertices.empty()) {
             overlay_dirty_ = false;
             rebuild_selection_overlay();
@@ -595,11 +762,22 @@ public:
         });
 
         RenderStats stats = renderer_.render_scene(scene_, selected_instance_, render_cfg_);
-        uint32_t w = renderer_.width();
-        uint32_t h = renderer_.height();
+
+        // Restore canonical primary-pane state on scene_
+        if (pane_id != 0) {
+            scene_.camera = prev_cam;
+            scene_.shading_mode = prev_shading;
+            render_cfg_.show_grid = prev_grid;
+        }
+
+        uint32_t rw = renderer_.width();
+        uint32_t rh = renderer_.height();
         const uint8_t* ptr = renderer_.readback_rgba();
-        py::bytes rgba(reinterpret_cast<const char*>(ptr), static_cast<size_t>(w) * h * 4);
-        return py::make_tuple(std::move(rgba), w, h, stats_to_dict(stats));
+        py::memoryview mv = py::memoryview::from_memory(
+            const_cast<uint8_t*>(ptr),
+            static_cast<py::ssize_t>(rw) * static_cast<py::ssize_t>(rh) * 4,
+            /*readonly=*/true);
+        return py::make_tuple(std::move(mv), rw, rh, stats_to_dict(stats));
     }
 
     void save_screenshot_ppm(const std::string& path) const {
@@ -612,6 +790,23 @@ private:
         LinearBvh blas;
         std::vector<FaceId> tri_faces;
     };
+
+    void reset_panes() {
+        Aabb b = scene_.visible_bounds();
+        panes_[0].camera = scene_.camera;
+        panes_[0].shading = scene_.shading_mode;
+        panes_[0].show_grid = render_cfg_.show_grid;
+
+        const CameraViewType defaults[3] = {CameraViewType::Top, CameraViewType::Front, CameraViewType::Right};
+        for (int i = 0; i < 3; ++i) {
+            auto& p = panes_[static_cast<size_t>(i + 1)];
+            p.camera = scene_.camera;
+            p.camera.set_view_type(defaults[i]);
+            if (!b.is_empty()) p.camera.frame_bounds(b);
+            p.shading = ShadingMode::ShadedWireframe;
+            p.show_grid = true;
+        }
+    }
 
     void ensure_tlas() {
         if (!tlas_dirty_) return;
@@ -708,7 +903,7 @@ private:
         const std::array<float, 4> vert_col = {1.0f, 0.85f, 0.18f, 1.0f};
         Vec3 cam_eye = scene_.camera.eye();
         Vec3 fwd = (scene_.camera.target - cam_eye).normalize_or_zero();
-        Vec3 right = fwd.cross(Vec3::unit_y()).normalize_or_zero();
+        Vec3 right = fwd.cross(scene_.camera.up_vector()).normalize_or_zero();
         Vec3 up = right.cross(fwd).normalize_or_zero();
         for (VertexId vid : mesh_selection_.vertices) {
             const Vertex* v = mesh->vertices.get(vid);
@@ -732,6 +927,7 @@ private:
 
     ViewportRenderer renderer_;
     Scene scene_;
+    std::array<ViewportPaneState, 4> panes_{};
     ScenePreset preset_ = ScenePreset::StudioShowcase;
     RenderGraphConfig render_cfg_{};
     ToolPipe tool_pipe_{};
@@ -783,10 +979,27 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("camera_zoom", &EngineSession::camera_zoom)
         .def("frame_scene", &EngineSession::frame_scene)
         .def("frame_selected", &EngineSession::frame_selected)
+        .def("pane_camera_orbit", &EngineSession::pane_camera_orbit)
+        .def("pane_camera_pan", &EngineSession::pane_camera_pan)
+        .def("pane_camera_zoom", &EngineSession::pane_camera_zoom)
+        .def("pane_frame_scene", &EngineSession::pane_frame_scene)
+        .def("pane_frame_selected", &EngineSession::pane_frame_selected)
+        .def("set_pane_view", &EngineSession::set_pane_view)
+        .def("get_pane_view", &EngineSession::get_pane_view)
+        .def("set_pane_shading", &EngineSession::set_pane_shading)
+        .def("get_pane_shading", &EngineSession::get_pane_shading)
+        .def("set_pane_grid", &EngineSession::set_pane_grid)
+        .def("get_pane_grid", &EngineSession::get_pane_grid)
         .def("set_shading_mode", &EngineSession::set_shading_mode)
         .def("get_shading_mode", &EngineSession::get_shading_mode)
         .def("set_render_flags", &EngineSession::set_render_flags)
         .def("get_render_flags", &EngineSession::get_render_flags)
+        .def("set_hdr_tonemap", &EngineSession::set_hdr_tonemap)
+        .def("get_hdr_tonemap", &EngineSession::get_hdr_tonemap)
+        .def("set_grid_settings", &EngineSession::set_grid_settings)
+        .def("get_grid_settings", &EngineSession::get_grid_settings)
+        .def("set_viewport_bg", &EngineSession::set_viewport_bg)
+        .def("get_viewport_bg", &EngineSession::get_viewport_bg)
         .def("set_selection_mode", &EngineSession::set_selection_mode)
         .def("set_action_center", &EngineSession::set_action_center)
         .def("set_falloff", &EngineSession::set_falloff)
@@ -794,6 +1007,9 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("selection_counts", &EngineSession::selection_counts)
         .def("pick_at", &EngineSession::pick_at,
              py::arg("ndc_x"), py::arg("ndc_y"), py::arg("additive") = false)
+        .def("pane_pick_at", &EngineSession::pane_pick_at,
+             py::arg("pane_id"), py::arg("ndc_x"), py::arg("ndc_y"),
+             py::arg("aspect"), py::arg("additive") = false)
         .def("nudge_selection", &EngineSession::nudge_selection)
         .def("undo", &EngineSession::undo)
         .def("redo", &EngineSession::redo)
@@ -804,5 +1020,6 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("pending_io_count", &EngineSession::pending_io_count)
         .def("poll_io_events", &EngineSession::poll_io_events)
         .def("render_frame", &EngineSession::render_frame)
+        .def("render_pane", &EngineSession::render_pane)
         .def("save_screenshot_ppm", &EngineSession::save_screenshot_ppm);
 }

@@ -9,24 +9,16 @@ on:
       tag:
         description: "Release tag to create or update"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.1"
         type: string
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build (${{ matrix.artifact }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact: windows-x86_64
-          - os: ubuntu-latest
-            artifact: linux-x86_64
+  build-windows:
+    name: Build Windows MatCAD.exe
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -35,18 +27,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Linux Vulkan, Ninja, and Qt runtime dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ninja-build libvulkan-dev glslc mesa-vulkan-drivers \
-            libegl1 libgl1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
-            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
-            libxcb-xinerama0 libxcb-xfixes0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3
-
       - name: Install Windows Vulkan SDK (headers, vulkan-1.lib, glslc)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
@@ -70,65 +51,42 @@ jobs:
           PYTHONPATH: python
           QT_QPA_PLATFORM: offscreen
         run: |
-          if [ -f build/matcad_tests ]; then
-            ./build/matcad_tests
-          else
-            ./build/Release/matcad_tests.exe
-          fi
+          ./build/Release/matcad_tests.exe
           pytest -v
 
-      - name: Build & Package standalone Windows MatCAD.exe
-        if: runner.os == 'Windows'
+      - name: Build standalone Windows MatCAD.exe
         shell: pwsh
         run: |
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name MatCAD `
             --paths python `
             --add-data "build/shaders;shaders" `
+            --add-data "python/matcad/assets;matcad/assets" `
             --hidden-import matcad._matcad_core `
             scripts/entry_point.py
 
-          # Smoke-test standalone MatCAD.exe headless render with bundled shaders
+          # Smoke-test standalone MatCAD.exe headless render with bundled shaders & splash asset
           $env:QT_QPA_PLATFORM = "offscreen"
           & dist\MatCAD.exe --headless-bench --preset studio --backend auto
 
-          New-Item -ItemType Directory -Force release-out, staging | Out-Null
+          New-Item -ItemType Directory -Force release-out | Out-Null
           Copy-Item dist\MatCAD.exe release-out\MatCAD.exe
-          Copy-Item dist\MatCAD.exe, build\Release\matcad_bench.exe, README.md, LICENSE staging\
-          Compress-Archive -Path staging\* -DestinationPath release-out\matcad-windows-x86_64.zip -Force
 
-      - name: Build & Package standalone Linux MatCAD binary
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          python -m PyInstaller --noconfirm --clean --onefile --name MatCAD \
-            --paths python \
-            --add-data "build/shaders:shaders" \
-            --hidden-import matcad._matcad_core \
-            scripts/entry_point.py
-
-          # Smoke-test standalone Linux MatCAD binary headless render
-          QT_QPA_PLATFORM=offscreen ./dist/MatCAD --headless-bench --preset studio --backend vulkan
-
-          mkdir -p release-out staging
-          cp dist/MatCAD build/matcad_bench README.md LICENSE staging/
-          tar -czf release-out/matcad-linux-x86_64.tar.gz -C staging .
-
-      - name: Upload build artifacts
+      - name: Upload MatCAD.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.artifact }}
-          path: release-out/*
+          name: dist-windows-exe
+          path: release-out/MatCAD.exe
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: build-windows
     runs-on: ubuntu-latest
     steps:
-      - name: Download build artifacts
+      - name: Download MatCAD.exe artifact
         uses: actions/download-artifact@v4
         with:
+          name: dist-windows-exe
           path: release-assets
-          merge-multiple: true
 
       - name: Create or update release
         env:
@@ -141,19 +99,21 @@ jobs:
             TAG_NAME="${INPUT_TAG}"
           fi
           NOTES=$(printf '%s\n' \
-            "MatCAD ${TAG_NAME} — Qt 6.10.3 (PySide6) + C++20 + Vulkan 1.3 & DirectX 12 hybrid Maya/VS Code 3D studio." \
+            "MatCAD ${TAG_NAME} — Pre-Phase 2 Performance Upgrade & Foundry Modo / Maya Studio Polish (Windows .exe)." \
             "" \
-            "Downloads:" \
-            "- **MatCAD.exe** — Standalone Windows executable (Vulkan 1.3 primary, DirectX 12 option; no Python install required)" \
-            "- **matcad-windows-x86_64.zip** — Windows bundle including MatCAD.exe + matcad_bench.exe" \
-            "- **matcad-linux-x86_64.tar.gz** — Standalone Linux executable + matcad_bench" \
+            "### Download" \
+            "- **MatCAD.exe** — Standalone Windows x86_64 executable (Qt 6.10.3 + C++20 + Vulkan 1.3 primary & DirectX 12 option; no Python install required)" \
             "" \
-            "Controls: Alt+LMB orbit, Alt+MMB pan, Alt+RMB/Wheel zoom, LMB BVH pick, 1-4 shading modes, A/F frame, G grid, H falloff heatmap, Ctrl+Shift+P Command Palette, Ctrl+Z/Ctrl+Shift+Z undo/redo.")
+            "### Highlights in ${TAG_NAME}" \
+            "- **Maximum-Performance Engine**: Mesh buffers upgraded to DEVICE_LOCAL (Vulkan) / DEFAULT (DirectX 12) VRAM with batched staging DMA uploads, O(1) flat-vector triangulation, multi-threaded parallel LinearBVH, zero-copy pybind11 memoryview, and 120Hz-capable render pacing." \
+            "- **Single / Dual / Quad Viewports**: Per-viewport Modo header panel for independent View Camera (Perspective / Top / Bottom / Front / Back / Right / Left orthographic) and Shading style sharing one GPU VRAM mesh pool." \
+            "- **Modo Preferences Dialog (Help -> Preferences..., Ctrl+,)**: Centralized GPU API selection, Finite vs Infinite Workplane Grid settings, 3 UI themes (Modo Charcoal, Autodesk Maya Dark, Modo Classic Blue), and 5 Viewport backdrop themes." \
+            "- **UI Polish**: Equal-width edge-to-edge left tool tabs, crisp toolset group boundaries under every tab, independent Show/Hide toggles for Command History & Python Script, and a custom startup splash screen.")
 
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${TAG_NAME}" release-assets/MatCAD.exe --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${TAG_NAME}" release-assets/* \
+            gh release create "${TAG_NAME}" release-assets/MatCAD.exe \
               --repo "${GITHUB_REPOSITORY}" \
               --title "MatCAD ${TAG_NAME}" \
               --notes "${NOTES}"

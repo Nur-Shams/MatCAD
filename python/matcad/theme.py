@@ -1,62 +1,181 @@
-"""Foundry Modo + Autodesk Maya hybrid dark charcoal/slate theme with minimal DCC sizing."""
+"""Multi-theme QSS engine (Modo Charcoal, Autodesk Maya Dark, Modo Classic Blue) + Viewport BG themes."""
 
-MODO_MAYA_QSS = """
-/* === Global Base: Modo Neutral Charcoal + Maya Dark Slate (Minimal Sizing) === */
-QMainWindow, QDialog, QWidget {
-    background-color: #2b2b2e;
-    color: #d0d0d4;
-    font-family: "Segoe UI", "Inter", "Noto Sans", sans-serif;
-    font-size: 11px;
+from __future__ import annotations
+
+# ---------------------------------------------------------------------------
+# Viewport Background Themes: key -> (Display Label, (R, G, B) linear HDR)
+# ---------------------------------------------------------------------------
+VIEWPORT_BG_THEMES: dict[str, tuple[str, tuple[float, float, float]]] = {
+    "modo_slate": ("Modo Studio Slate", (0.032, 0.036, 0.044)),
+    "maya_vp2": ("Maya Viewport 2.0", (0.048, 0.056, 0.068)),
+    "modo_blue": ("Modo Classic Blue", (0.028, 0.048, 0.078)),
+    "dark_obsidian": ("Dark Obsidian", (0.012, 0.014, 0.018)),
+    "light_clay": ("Light Clay Studio", (0.145, 0.155, 0.168)),
 }
 
-/* === Top Menu Bar (Compact 22px) === */
-QMenuBar {
-    background-color: #242427;
-    color: #c8c8cc;
-    border-bottom: 1px solid #18181a;
+# ---------------------------------------------------------------------------
+# UI Themes: key -> palette tokens
+# ---------------------------------------------------------------------------
+UI_THEMES: dict[str, dict[str, str]] = {
+    "modo_charcoal": {
+        "label": "Modo Charcoal (Default)",
+        "bg": "#2b2b2e",
+        "bg_alt": "#313136",
+        "bg_dark": "#242427",
+        "bg_darker": "#1f1f23",
+        "bg_strip": "#222225",
+        "panel_hdr": "#27272b",
+        "border": "#414149",
+        "border_dark": "#19191c",
+        "border_light": "#4f4f58",
+        "toolset_bg": "#29292e",
+        "toolset_border": "#4a4a55",
+        "text": "#d0d0d4",
+        "text_muted": "#9c9ca4",
+        "text_bright": "#ffffff",
+        "btn_bg": "#3f3f46",
+        "btn_hover": "#4b4b54",
+        "btn_pressed": "#2c2c31",
+        "btn_live_bg": "#43434b",
+        "btn_planned_bg": "#35353b",
+        "accent": "#f0821e",
+        "accent_dark": "#d97218",
+        "accent_light": "#f59438",
+        "selection": "#3b6ea5",
+        "selection_light": "#5285a6",
+        "input_bg": "#232327",
+        "rail_bg": "#242428",
+        "rail_btn": "#2a2a2f",
+        "rail_hover": "#35353c",
+        "rail_checked": "#38383f",
+    },
+    "maya_dark": {
+        "label": "Autodesk Maya Dark",
+        "bg": "#373737",
+        "bg_alt": "#404040",
+        "bg_dark": "#2d2d2d",
+        "bg_darker": "#242424",
+        "bg_strip": "#2b2b2b",
+        "panel_hdr": "#323232",
+        "border": "#505050",
+        "border_dark": "#202020",
+        "border_light": "#5e5e5e",
+        "toolset_bg": "#333333",
+        "toolset_border": "#565656",
+        "text": "#d8d8d8",
+        "text_muted": "#a8a8a8",
+        "text_bright": "#ffffff",
+        "btn_bg": "#4c4c4c",
+        "btn_hover": "#5a5a5a",
+        "btn_pressed": "#343434",
+        "btn_live_bg": "#515151",
+        "btn_planned_bg": "#414141",
+        "accent": "#5285a6",
+        "accent_dark": "#427190",
+        "accent_light": "#6ca2c4",
+        "selection": "#5285a6",
+        "selection_light": "#6ca2c4",
+        "input_bg": "#2a2a2a",
+        "rail_bg": "#2e2e2e",
+        "rail_btn": "#363636",
+        "rail_hover": "#444444",
+        "rail_checked": "#4b4b4b",
+    },
+    "modo_blue": {
+        "label": "Modo Classic Blue",
+        "bg": "#242d38",
+        "bg_alt": "#2b3644",
+        "bg_dark": "#1d252f",
+        "bg_darker": "#182029",
+        "bg_strip": "#1a222c",
+        "panel_hdr": "#202a36",
+        "border": "#3c4b5e",
+        "border_dark": "#141a22",
+        "border_light": "#4c5f76",
+        "toolset_bg": "#212a35",
+        "toolset_border": "#465970",
+        "text": "#d4dfec",
+        "text_muted": "#93a5bb",
+        "text_bright": "#ffffff",
+        "btn_bg": "#344354",
+        "btn_hover": "#405368",
+        "btn_pressed": "#232e3b",
+        "btn_live_bg": "#38495c",
+        "btn_planned_bg": "#2b3746",
+        "accent": "#4d94d4",
+        "accent_dark": "#397bb8",
+        "accent_light": "#6eb0eb",
+        "selection": "#3c7ab4",
+        "selection_light": "#5b9ad4",
+        "input_bg": "#1b232d",
+        "rail_bg": "#1c242e",
+        "rail_btn": "#232d3a",
+        "rail_hover": "#2e3c4d",
+        "rail_checked": "#344559",
+    },
+}
+
+
+def get_ui_stylesheet(theme_key: str = "modo_charcoal") -> str:
+    """Generates a complete minimal-sizing DCC stylesheet for the chosen UI theme."""
+    p = UI_THEMES.get(theme_key, UI_THEMES["modo_charcoal"])
+    return f"""
+/* === Global Base: {p['label']} (Minimal DCC Sizing) === */
+QMainWindow, QDialog, QWidget {{
+    background-color: {p['bg']};
+    color: {p['text']};
+    font-family: "Segoe UI", "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+}}
+
+/* === Top Menu Bar (Compact 21px) === */
+QMenuBar {{
+    background-color: {p['bg_dark']};
+    color: {p['text']};
+    border-bottom: 1px solid {p['border_dark']};
     padding: 0px 4px;
     min-height: 21px;
     font-size: 11px;
-}
-QMenuBar::item {
+}}
+QMenuBar::item {{
     background: transparent;
     padding: 2px 7px;
     border-radius: 2px;
-}
-QMenuBar::item:selected {
-    background-color: #3d3d43;
-    color: #ffffff;
-}
-QMenu {
-    background-color: #2a2a2e;
-    color: #d4d4d8;
-    border: 1px solid #47474e;
+}}
+QMenuBar::item:selected {{
+    background-color: {p['btn_hover']};
+    color: {p['text_bright']};
+}}
+QMenu {{
+    background-color: {p['bg']};
+    color: {p['text']};
+    border: 1px solid {p['border_light']};
     padding: 3px 0px;
     font-size: 11px;
-}
-QMenu::item {
+}}
+QMenu::item {{
     padding: 3px 20px 3px 12px;
-}
-QMenu::item:selected {
-    background-color: #3b6ea5;
-    color: #ffffff;
-}
-QMenu::separator {
+}}
+QMenu::item:selected {{
+    background-color: {p['selection']};
+    color: {p['text_bright']};
+}}
+QMenu::separator {{
     height: 1px;
-    background: #3e3e44;
+    background: {p['border']};
     margin: 3px 6px;
-}
+}}
 
 /* === Modo Top Layout Switcher Strip (21px) === */
-QFrame#ModoLayoutBar {
-    background-color: #222225;
-    border-bottom: 1px solid #161618;
+QFrame#ModoLayoutBar {{
+    background-color: {p['bg_strip']};
+    border-bottom: 1px solid {p['border_dark']};
     min-height: 21px;
     max-height: 21px;
-}
-QToolButton#LayoutTabBtn {
+}}
+QToolButton#LayoutTabBtn {{
     background-color: transparent;
-    color: #9c9ca4;
+    color: {p['text_muted']};
     border: none;
     border-bottom: 2px solid transparent;
     border-radius: 0px;
@@ -64,343 +183,390 @@ QToolButton#LayoutTabBtn {
     font-size: 10.5px;
     font-weight: 600;
     min-height: 18px;
-}
-QToolButton#LayoutTabBtn:hover {
-    color: #e4e4e8;
-    background-color: #2f2f34;
-}
-QToolButton#LayoutTabBtn:checked {
-    color: #ffffff;
-    background-color: #323237;
-    border-bottom: 2px solid #f0821e;
-}
+}}
+QToolButton#LayoutTabBtn:hover {{
+    color: {p['text_bright']};
+    background-color: {p['bg_alt']};
+}}
+QToolButton#LayoutTabBtn:checked {{
+    color: {p['text_bright']};
+    background-color: {p['bg_alt']};
+    border-bottom: 2px solid {p['accent']};
+}}
 
-/* === Modo Modes Toolbar (Vertices/Edges/Polygons/Items + Action Center + Falloff) === */
-QToolBar#ModoModesBar {
-    background-color: #313136;
-    border-bottom: 1px solid #1a1a1d;
+/* === Modo Modes Toolbar === */
+QToolBar#ModoModesBar {{
+    background-color: {p['bg_alt']};
+    border-bottom: 1px solid {p['border_dark']};
     spacing: 2px;
     padding: 2px 5px;
     min-height: 25px;
-}
-QToolBar#ModoModesBar::separator {
+}}
+QToolBar#ModoModesBar::separator {{
     width: 1px;
-    background: #48484f;
+    background: {p['border_light']};
     margin: 3px 4px;
-}
+}}
 
-/* === Minimal Compact Buttons (Modo Flat Bevel + Maya Slate) === */
-QToolButton, QPushButton {
-    background-color: #3f3f46;
-    color: #d4d4d8;
-    border: 1px solid #4f4f58;
-    border-top-color: #585862;
-    border-bottom-color: #26262a;
+/* === Minimal Compact Buttons === */
+QToolButton, QPushButton {{
+    background-color: {p['btn_bg']};
+    color: {p['text']};
+    border: 1px solid {p['border_light']};
+    border-bottom-color: {p['border_dark']};
     border-radius: 2px;
     padding: 1px 6px;
     min-height: 18px;
     font-size: 10.5px;
-}
-QToolButton:hover, QPushButton:hover {
-    background-color: #4b4b54;
-    border-color: #666672;
-    color: #ffffff;
-}
-QToolButton:pressed, QPushButton:pressed {
-    background-color: #2c2c31;
-}
-QToolButton:checked, QPushButton:checked {
-    background-color: #d97218;
-    border: 1px solid #f59438;
-    color: #ffffff;
+}}
+QToolButton:hover, QPushButton:hover {{
+    background-color: {p['btn_hover']};
+    border-color: {p['selection_light']};
+    color: {p['text_bright']};
+}}
+QToolButton:pressed, QPushButton:pressed {{
+    background-color: {p['btn_pressed']};
+}}
+QToolButton:checked, QPushButton:checked {{
+    background-color: {p['accent_dark']};
+    border: 1px solid {p['accent_light']};
+    color: {p['text_bright']};
     font-weight: 600;
-}
+}}
 
-/* Mode buttons (Vert / Edge / Poly / Mat / Item) */
-QToolButton#ModeBtn {
+/* Mode buttons (Vert / Edge / Poly / Item) */
+QToolButton#ModeBtn {{
     padding: 1px 8px;
     min-height: 19px;
     font-weight: 600;
-}
-QToolButton#ModeBtn:checked {
-    background-color: #e07a1a;
-    border-color: #ff9d42;
-    color: #ffffff;
-}
+}}
+QToolButton#ModeBtn:checked {{
+    background-color: {p['accent_dark']};
+    border-color: {p['accent_light']};
+    color: {p['text_bright']};
+}}
+
+/* Viewport Layout Switcher Buttons (Single / Dual / Quad) */
+QToolButton#VpLayoutBtn {{
+    padding: 1px 7px;
+    min-height: 18px;
+    font-size: 10px;
+    font-weight: 600;
+}}
+QToolButton#VpLayoutBtn:checked {{
+    background-color: {p['selection']};
+    border-color: {p['selection_light']};
+    color: {p['text_bright']};
+}}
 
 /* Active vs Planned Tool Palette Buttons */
-QPushButton#ToolBtn {
+QPushButton#ToolBtn {{
     text-align: left;
     padding: 2px 6px;
     min-height: 19px;
     max-height: 21px;
     font-size: 10.5px;
-}
-QPushButton#ToolBtn[live="true"] {
-    background-color: #43434b;
-    color: #ededf0;
-    border-left: 2px solid #5285a6;
-}
-QPushButton#ToolBtn[live="true"]:hover {
-    background-color: #4f4f59;
-    border-left: 2px solid #f0821e;
-}
-QPushButton#ToolBtn[planned="true"] {
-    background-color: #35353b;
-    color: #9e9ea8;
-    border-color: #414149;
-}
-QPushButton#ToolBtn[planned="true"]:hover {
-    background-color: #3f3f47;
-    color: #d4d4dc;
-    border-color: #5a5a66;
-}
-QPushButton#ToolBtn:checked {
-    background-color: #d97218;
-    border-color: #f59438;
-    border-left: 2px solid #ffd099;
-    color: #ffffff;
+}}
+QPushButton#ToolBtn[live="true"] {{
+    background-color: {p['btn_live_bg']};
+    color: {p['text_bright']};
+    border-left: 2px solid {p['selection_light']};
+}}
+QPushButton#ToolBtn[live="true"]:hover {{
+    background-color: {p['btn_hover']};
+    border-left: 2px solid {p['accent']};
+}}
+QPushButton#ToolBtn[planned="true"] {{
+    background-color: {p['btn_planned_bg']};
+    color: {p['text_muted']};
+    border-color: {p['border']};
+}}
+QPushButton#ToolBtn[planned="true"]:hover {{
+    background-color: {p['btn_bg']};
+    color: {p['text_bright']};
+    border-color: {p['border_light']};
+}}
+QPushButton#ToolBtn:checked {{
+    background-color: {p['accent_dark']};
+    border-color: {p['accent_light']};
+    border-left: 2px solid {p['text_bright']};
+    color: {p['text_bright']};
     font-weight: 600;
-}
+}}
 
-QPushButton#DropToolBtn {
-    background-color: #3a5d7c;
-    border-color: #5285a6;
-    color: #ffffff;
+QPushButton#DropToolBtn {{
+    background-color: {p['selection']};
+    border-color: {p['selection_light']};
+    color: {p['text_bright']};
     font-weight: 600;
     padding: 1px 7px;
-}
-QPushButton#DropToolBtn:hover {
-    background-color: #4a7398;
-}
+}}
+QPushButton#DropToolBtn:hover {{
+    background-color: {p['selection_light']};
+}}
 
-/* === Far-Left Modo Vertical Tool Tab Rail (Compact 64px) === */
-QFrame#ModoToolRail {
-    background-color: #242428;
-    border-right: 1px solid #19191c;
-    min-width: 66px;
-    max-width: 66px;
-}
-QToolButton#ModoRailTab {
-    background-color: #2a2a2f;
-    color: #a6a6b0;
+/* === Far-Left Modo Vertical Tool Tab Rail (Equal-width 82px Edge-to-Edge) === */
+QFrame#ModoToolRail {{
+    background-color: {p['rail_bg']};
+    border-right: 1px solid {p['border_dark']};
+    min-width: 82px;
+    max-width: 82px;
+}}
+QToolButton#ModoRailTab {{
+    background-color: {p['rail_btn']};
+    color: {p['text_muted']};
     border: none;
-    border-bottom: 1px solid #1d1d21;
-    border-left: 2px solid transparent;
+    border-bottom: 1px solid {p['border_dark']};
+    border-left: 3px solid transparent;
     border-radius: 0px;
     padding: 4px 5px;
     text-align: left;
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 600;
-    min-height: 20px;
-    max-height: 22px;
-}
-QToolButton#ModoRailTab:hover {
-    background-color: #35353c;
-    color: #ececf0;
-}
-QToolButton#ModoRailTab:checked {
-    background-color: #38383f;
-    color: #ffffff;
-    border-left: 2px solid #f0821e;
-}
+    min-height: 21px;
+    max-height: 23px;
+}}
+QToolButton#ModoRailTab:hover {{
+    background-color: {p['rail_hover']};
+    color: {p['text_bright']};
+}}
+QToolButton#ModoRailTab:checked {{
+    background-color: {p['rail_checked']};
+    color: {p['text_bright']};
+    border-left: 3px solid {p['accent']};
+}}
 
 /* === Docked Panels & Section Headers === */
-QFrame#PanelSurface {
-    background-color: #313136;
-    border: 1px solid #1e1e22;
-}
-QLabel#PanelHeader {
-    background-color: #27272b;
-    color: #b4b4be;
-    border-bottom: 1px solid #1b1b1e;
+QFrame#PanelSurface {{
+    background-color: {p['bg_alt']};
+    border: 1px solid {p['border_dark']};
+}}
+QFrame#PanelHeaderBar {{
+    background-color: {p['panel_hdr']};
+    border-top: 1px solid {p['border_dark']};
+    border-bottom: 1px solid {p['border_dark']};
+}}
+QLabel#PanelHeader {{
+    background-color: {p['panel_hdr']};
+    color: {p['text']};
+    border-bottom: 1px solid {p['border_dark']};
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.6px;
     text-transform: uppercase;
     padding: 3px 6px;
-}
-QLabel#SubHeader {
-    color: #9e9ea8;
+}}
+QLabel#SubHeader {{
+    color: {p['text_muted']};
     font-size: 10px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    padding: 3px 2px 1px 2px;
-}
-QLabel#HintLabel {
-    color: #8f929b;
+    padding: 2px 2px 1px 2px;
+}}
+QLabel#HintLabel {{
+    color: {p['text_muted']};
     font-size: 10px;
-}
+}}
 
-QGroupBox {
-    border: 1px solid #414149;
-    border-radius: 2px;
+/* === Standard GroupBox & Toolset Group Boundary Box === */
+QGroupBox {{
+    border: 1px solid {p['border']};
+    border-radius: 3px;
     margin-top: 8px;
     padding: 6px 5px 5px 5px;
-    background-color: #2c2c31;
+    background-color: {p['toolset_bg']};
     font-size: 10px;
     font-weight: 700;
-    color: #bdbdc6;
-}
-QGroupBox::title {
+    color: {p['text']};
+}}
+QGroupBox::title {{
     subcontrol-origin: margin;
     left: 6px;
-    padding: 0 3px;
-}
+    padding: 0 4px;
+}}
+QGroupBox#ToolsetBox {{
+    border: 1px solid {p['toolset_border']};
+    border-radius: 3px;
+    margin-top: 9px;
+    padding: 7px 4px 5px 4px;
+    background-color: {p['toolset_bg']};
+    font-size: 10px;
+    font-weight: 700;
+    color: {p['text']};
+}}
+QGroupBox#ToolsetBox::title {{
+    subcontrol-origin: margin;
+    left: 7px;
+    padding: 0 4px;
+    background-color: {p['bg_alt']};
+}}
 
-/* === Compact Tabs (Modo Right Docks & Bottom Drawer) === */
-QTabWidget::pane {
-    border: 1px solid #1f1f23;
+/* === Multi-Viewport Pane Frame & Per-Pane Modo Header Bar === */
+QFrame#ViewportPane {{
+    border: 1px solid {p['border_dark']};
+    background-color: {p['bg_darker']};
+}}
+QFrame#ViewportPane[active="true"] {{
+    border: 1px solid {p['accent']};
+}}
+QFrame#ViewportBar {{
+    background-color: {p['panel_hdr']};
+    border-bottom: 1px solid {p['border_dark']};
+    min-height: 21px;
+    max-height: 21px;
+}}
+QFrame#ViewportBar QComboBox, QFrame#ViewportBar QToolButton {{
+    min-height: 16px;
+    max-height: 17px;
+    font-size: 10px;
+    padding: 0px 4px;
+}}
+
+/* === Compact Tabs === */
+QTabWidget::pane {{
+    border: 1px solid {p['border_dark']};
     border-top: none;
-    background-color: #2e2e33;
-}
-QTabBar::tab {
-    background-color: #252529;
-    color: #9d9da6;
+    background-color: {p['bg']};
+}}
+QTabBar::tab {{
+    background-color: {p['bg_dark']};
+    color: {p['text_muted']};
     padding: 3px 8px;
-    border: 1px solid #1d1d21;
+    border: 1px solid {p['border_dark']};
     border-bottom: none;
     margin-right: 1px;
     font-size: 10.5px;
     font-weight: 600;
     min-height: 17px;
-}
-QTabBar::tab:hover {
-    background-color: #323238;
-    color: #e4e4ea;
-}
-QTabBar::tab:selected {
-    background-color: #34343a;
-    color: #ffffff;
-    border-top: 2px solid #f0821e;
-}
+}}
+QTabBar::tab:hover {{
+    background-color: {p['bg_alt']};
+    color: {p['text_bright']};
+}}
+QTabBar::tab:selected {{
+    background-color: {p['bg_alt']};
+    color: {p['text_bright']};
+    border-top: 2px solid {p['accent']};
+}}
 
-/* === Item List (Modo) / Outliner (Maya) & Tool Pipe Table === */
-QTreeWidget, QListWidget, QTableWidget {
-    background-color: #252529;
-    alternate-background-color: #29292e;
-    border: 1px solid #3c3c43;
-    color: #d2d2d8;
+/* === Trees, Lists, Tables === */
+QTreeWidget, QListWidget, QTableWidget {{
+    background-color: {p['bg_dark']};
+    alternate-background-color: {p['toolset_bg']};
+    border: 1px solid {p['border']};
+    color: {p['text']};
     font-size: 10.5px;
     outline: 0;
-    gridline-color: #34343a;
-}
-QTreeWidget::item, QListWidget::item {
+    gridline-color: {p['bg_alt']};
+}}
+QTreeWidget::item, QListWidget::item {{
     padding: 2px 3px;
     min-height: 17px;
-}
-QTreeWidget::item:hover, QListWidget::item:hover {
-    background-color: #353840;
-}
-QTreeWidget::item:selected, QListWidget::item:selected, QTableWidget::item:selected {
-    background-color: #3b6ea5;
-    color: #ffffff;
-}
-QHeaderView::section {
-    background-color: #2b2b30;
-    color: #a4a4ae;
+}}
+QTreeWidget::item:hover, QListWidget::item:hover {{
+    background-color: {p['btn_bg']};
+}}
+QTreeWidget::item:selected, QListWidget::item:selected, QTableWidget::item:selected {{
+    background-color: {p['selection']};
+    color: {p['text_bright']};
+}}
+QHeaderView::section {{
+    background-color: {p['panel_hdr']};
+    color: {p['text_muted']};
     padding: 2px 5px;
     border: none;
-    border-right: 1px solid #3a3a41;
-    border-bottom: 1px solid #3a3a41;
+    border-right: 1px solid {p['border']};
+    border-bottom: 1px solid {p['border']};
     font-size: 10px;
     font-weight: 600;
-}
+}}
 
-/* === Compact Inputs, SpinBoxes (Maya Channel Box / Modo Haul Fields) & Combos === */
-QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {
-    background-color: #232327;
-    color: #e2e2e8;
-    border: 1px solid #44444d;
+/* === Compact Inputs, SpinBoxes & Combos === */
+QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {{
+    background-color: {p['input_bg']};
+    color: {p['text_bright']};
+    border: 1px solid {p['border']};
     border-radius: 2px;
     padding: 1px 4px;
     min-height: 18px;
     max-height: 20px;
     font-size: 10.5px;
-}
-QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus {
-    border-color: #f0821e;
-}
-QComboBox::drop-down {
+}}
+QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {{
+    border-color: {p['accent']};
+}}
+QComboBox::drop-down {{
     width: 14px;
-    border-left: 1px solid #3c3c44;
-}
-QComboBox QAbstractItemView {
-    background-color: #29292e;
-    color: #d8d8de;
-    selection-background-color: #3b6ea5;
-    border: 1px solid #4d4d56;
+    border-left: 1px solid {p['border']};
+}}
+QComboBox QAbstractItemView {{
+    background-color: {p['bg']};
+    color: {p['text']};
+    selection-background-color: {p['selection']};
+    border: 1px solid {p['border_light']};
     font-size: 10.5px;
-}
+}}
 
-/* === Compact Sliders (Maya + Modo) === */
-QSlider::groove:horizontal {
+/* === Compact Sliders === */
+QSlider::groove:horizontal {{
     height: 3px;
-    background: #1f1f23;
-    border: 1px solid #3c3c44;
+    background: {p['bg_darker']};
+    border: 1px solid {p['border']};
     border-radius: 1px;
-}
-QSlider::sub-page:horizontal {
-    background: #5285a6;
+}}
+QSlider::sub-page:horizontal {{
+    background: {p['selection_light']};
     border-radius: 1px;
-}
-QSlider::handle:horizontal {
-    background: #d8d8e0;
-    border: 1px solid #222226;
+}}
+QSlider::handle:horizontal {{
+    background: {p['text']};
+    border: 1px solid {p['border_dark']};
     width: 9px;
     height: 11px;
     margin: -5px 0;
     border-radius: 2px;
-}
-QSlider::handle:horizontal:hover {
-    background: #f0821e;
-}
+}}
+QSlider::handle:horizontal:hover {{
+    background: {p['accent']};
+}}
 
-/* === Viewport Header Strip (Modo Minimal Top Bar) === */
-QFrame#ViewportBar {
-    background-color: #26262a;
-    border-bottom: 1px solid #18181b;
-    min-height: 22px;
-    max-height: 22px;
-}
-QFrame#ViewportBar QComboBox, QFrame#ViewportBar QToolButton {
-    min-height: 16px;
-    max-height: 18px;
-    font-size: 10px;
-    padding: 0px 5px;
-}
+/* === Checkboxes & Radios === */
+QCheckBox, QRadioButton {{
+    spacing: 5px;
+    font-size: 10.5px;
+}}
 
 /* === Command History & Python Console === */
-QPlainTextEdit {
-    background-color: #1f1f23;
-    color: #cfd2da;
+QPlainTextEdit {{
+    background-color: {p['bg_darker']};
+    color: {p['text']};
     border: none;
     font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
     font-size: 10.5px;
-}
+}}
 
-/* === Minimal Bottom Status Bar (20px) === */
-QStatusBar {
-    background-color: #242428;
-    color: #b8b8c2;
-    border-top: 1px solid #161619;
+/* === Minimal Bottom Status Bar (21px) === */
+QStatusBar {{
+    background-color: {p['bg_dark']};
+    color: {p['text_muted']};
+    border-top: 1px solid {p['border_dark']};
     font-size: 10.5px;
-    min-height: 20px;
-    max-height: 20px;
-}
-QStatusBar::item {
+    min-height: 21px;
+    max-height: 21px;
+}}
+QStatusBar::item {{
     border: none;
-}
-QStatusBar QLabel {
+}}
+QStatusBar QLabel {{
     background: transparent;
-    color: #b8b8c2;
-    padding: 0 6px;
+    color: {p['text_muted']};
+    padding: 0 5px;
     font-size: 10.5px;
-}
-QPushButton#BackendBadge {
-    background-color: #d97218;
-    color: #ffffff;
+}}
+QPushButton#BackendBadge {{
+    background-color: {p['accent_dark']};
+    color: {p['text_bright']};
     border: none;
     border-radius: 0px;
     padding: 1px 8px;
@@ -408,37 +574,64 @@ QPushButton#BackendBadge {
     max-height: 20px;
     font-size: 10px;
     font-weight: 700;
-}
-QPushButton#BackendBadge:hover {
-    background-color: #f0821e;
-}
+}}
+QPushButton#BackendBadge:hover {{
+    background-color: {p['accent']};
+}}
+QToolButton#StatusToggleBtn {{
+    background-color: {p['bg_alt']};
+    color: {p['text_muted']};
+    border: 1px solid {p['border']};
+    border-radius: 2px;
+    padding: 0px 6px;
+    min-height: 16px;
+    max-height: 17px;
+    font-size: 10px;
+    font-weight: 600;
+}}
+QToolButton#StatusToggleBtn:checked {{
+    background-color: {p['selection']};
+    border-color: {p['selection_light']};
+    color: {p['text_bright']};
+}}
 
-/* === Crisp 1-2px Splitters & Slim Scrollbars === */
-QSplitter::handle {
-    background-color: #19191c;
-}
-QSplitter::handle:horizontal {
+/* === Preferences Dialog Banner === */
+QLabel#PrefsBanner {{
+    background-color: {p['panel_hdr']};
+    color: {p['text_bright']};
+    border-bottom: 1px solid {p['border']};
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+/* === Crisp Splitters & Slim Scrollbars === */
+QSplitter::handle {{
+    background-color: {p['border_dark']};
+}}
+QSplitter::handle:horizontal {{
     width: 2px;
-}
-QSplitter::handle:vertical {
+}}
+QSplitter::handle:vertical {{
     height: 2px;
-}
-QScrollBar:vertical {
-    background: #232327;
+}}
+QScrollBar:vertical {{
+    background: {p['bg_dark']};
     width: 8px;
-}
-QScrollBar::handle:vertical {
-    background: #46464f;
+}}
+QScrollBar::handle:vertical {{
+    background: {p['border_light']};
     min-height: 20px;
     border-radius: 3px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #5f5f6b;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {p['selection_light']};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
-}
+}}
 """
 
-# Backward-compatible alias
+
+MODO_MAYA_QSS = get_ui_stylesheet("modo_charcoal")
 MAYA_VSCODE_QSS = MODO_MAYA_QSS

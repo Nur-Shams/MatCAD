@@ -56,6 +56,16 @@ struct SceneLight {
     bool cast_shadows = true;
 };
 
+enum class CameraViewType : uint32_t {
+    Perspective = 0,
+    Top = 1,
+    Bottom = 2,
+    Front = 3,
+    Back = 4,
+    Right = 5,
+    Left = 6,
+};
+
 struct OrbitCamera {
     Vec3 target = {0.0f, 0.5f, 0.0f};
     float yaw = 0.72f;
@@ -64,11 +74,17 @@ struct OrbitCamera {
     float fov_y = to_radians(42.0f);
     float near_plane = 0.01f;
     float far_plane = 2000.0f;
+    CameraViewType view_type = CameraViewType::Perspective;
+    bool orthographic = false;
 
+    void set_view_type(CameraViewType type);
     Vec3 eye() const;
+    Vec3 up_vector() const;
     Mat4 view_matrix() const;
     Mat4 projection_matrix(float aspect) const;
+    Mat4 projection_matrix_vk(float aspect) const;
     Mat4 view_proj(float aspect) const;
+    Mat4 view_proj_vk(float aspect) const;
     std::optional<Ray> screen_ray(float ndc_x, float ndc_y, float aspect) const;
     void frame_bounds(const Aabb& bounds);
     void orbit(float delta_yaw, float delta_pitch);

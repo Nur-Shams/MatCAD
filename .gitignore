@@ -26,3 +26,4 @@ venv/
 Thumbs.db
 *.ppm
 *.png
+!python/matcad/assets/*.png

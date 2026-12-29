@@ -101,6 +101,24 @@ Mat4 Mat4::perspective_rh_vk(float fov_y_rad, float aspect, float z_near, float 
     return m;
 }
 
+Mat4 Mat4::ortho_rh_zo(float left, float right, float bottom, float top, float z_near, float z_far) {
+    float rl = std::max(right - left, 1.0e-5f);
+    float tb = std::max(top - bottom, 1.0e-5f);
+    float fn = std::max(z_far - z_near, 1.0e-5f);
+    Mat4 m = identity();
+    m.cols[0] = {2.0f / rl, 0.0f, 0.0f, 0.0f};
+    m.cols[1] = {0.0f, 2.0f / tb, 0.0f, 0.0f};
+    m.cols[2] = {0.0f, 0.0f, -1.0f / fn, 0.0f};
+    m.cols[3] = {-(right + left) / rl, -(top + bottom) / tb, -z_near / fn, 1.0f};
+    return m;
+}
+
+Mat4 Mat4::ortho_rh_vk(float left, float right, float bottom, float top, float z_near, float z_far) {
+    Mat4 m = ortho_rh_zo(left, right, bottom, top, z_near, z_far);
+    m.cols[1].y = -m.cols[1].y;
+    return m;
+}
+
 Mat4 Mat4::operator*(const Mat4& rhs) const {
     Mat4 out{};
     for (int c = 0; c < 4; ++c) {

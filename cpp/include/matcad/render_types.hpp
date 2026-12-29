@@ -21,6 +21,10 @@ struct alignas(16) FrameUniforms {
     std::array<float, 4> camera_pos_exposure{};
     std::array<float, 4> key_light_dir_intensity{};
     std::array<float, 4> key_light_color_mode{};
+    // Grid parameters: (minor_spacing, major_spacing, macro_spacing, finite_half_extent)
+    std::array<float, 4> grid_params_0{0.25f, 1.0f, 10.0f, 10.0f};
+    // Grid parameters: (infinite_flag, fade_distance, opacity, show_axes)
+    std::array<float, 4> grid_params_1{0.0f, 140.0f, 0.90f, 1.0f};
 };
 
 struct alignas(16) MaterialUniforms {
@@ -54,6 +58,17 @@ struct OverlayVertex {
 };
 static_assert(sizeof(OverlayVertex) == 28, "OverlayVertex must be tightly packed 28 bytes");
 
+struct GridSettings {
+    bool infinite = false;        // False = Finite Maya/Modo grid; True = Infinite horizon grid
+    float extent = 10.0f;         // Half-size in meters when finite (e.g., 10m -> 20m x 20m grid)
+    float minor_spacing = 0.25f;  // Minor subdivision spacing (m)
+    float major_spacing = 1.0f;   // Major line spacing (m)
+    float macro_spacing = 10.0f;  // Macro block spacing (m)
+    float fade_distance = 140.0f; // Distance fade for infinite grid (m)
+    float opacity = 0.90f;        // Overall grid line opacity
+    bool show_axes = true;        // Highlight X (red) and Z (blue) origin axes
+};
+
 struct RenderStats {
     uint64_t triangles_total = 0;
     uint64_t triangles = 0;
@@ -81,6 +96,9 @@ struct RenderGraphConfig {
     bool ssr_enabled = false;
     bool show_falloff_heatmap = false;
     float exposure = 1.0f;
+    GridSettings grid{};
+    // Linear HDR viewport background clear color (driven by Viewport Theme in Preferences)
+    std::array<float, 4> bg_color{0.032f, 0.036f, 0.044f, 1.0f};
 };
 
 struct BackendInfo {
@@ -89,6 +107,7 @@ struct BackendInfo {
     std::string adapter_name;
     std::string api_version;
     bool is_software = false;
+    bool device_local_vram = true;
 };
 
 } // namespace matcad

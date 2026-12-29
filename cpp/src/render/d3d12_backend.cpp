@@ -103,6 +103,15 @@ struct DxMesh {
     uint64_t synced_generation = 0;
 };
 
+struct DxPendingCopy {
+    ID3D12Resource* dst = nullptr;
+    UINT64 dst_offset = 0;
+    UINT64 src_offset = 0;
+    UINT64 size = 0;
+    D3D12_RESOURCE_STATES after_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    bool needs_pre_barrier = false;
+};
+
 } // namespace
 
 struct D3D12Backend::Impl {
@@ -133,6 +142,10 @@ struct D3D12Backend::Impl {
     std::vector<uint8_t> tight_rgba;
 
     DxBuffer frame_cb;
+    DxBuffer staging_buf;
+    UINT64 staging_cursor = 0;
+    std::vector<DxPendingCopy> pending_copies;
+
     DxBuffer instance_buf;
     DxBuffer overlay_tri_buf;
     uint32_t overlay_tri_count = 0;
@@ -164,6 +177,8 @@ struct D3D12Backend::Impl {
 
     ~Impl() {
         wait_gpu();
+        pending_copies.clear();
+        staging_buf.release();
         if (fence_event) CloseHandle(fence_event);
     }
 
@@ -188,6 +203,18 @@ struct D3D12Backend::Impl {
                  "CreateCommittedResource(upload)");
         D3D12_RANGE rr{0, 0};
         dx_check(b.resource->Map(0, &rr, &b.mapped), "Map(upload)");
+        return b;
+    }
+
+    DxBuffer create_default_buffer(UINT64 bytes, D3D12_RESOURCE_STATES initial_state) {
+        DxBuffer b;
+        b.size = std::max<UINT64>(bytes, 256);
+        auto hp = make_heap(D3D12_HEAP_TYPE_DEFAULT);
+        auto desc = make_buf_desc(b.size);
+        dx_check(device->CreateCommittedResource(
+                     &hp, D3D12_HEAP_FLAG_NONE, &desc,
+                     initial_state, nullptr, IID_PPV_ARGS(&b.resource)),
+                 "CreateCommittedResource(default)");
         return b;
     }
 
@@ -224,6 +251,7 @@ struct D3D12Backend::Impl {
         backend_info.adapter_name = name_buf;
         backend_info.api_version = "12.0";
         backend_info.is_software = (chosen_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        backend_info.device_local_vram = true;
 
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -569,13 +597,113 @@ struct D3D12Backend::Impl {
         create_targets(w, h);
     }
 
+    void record_pending_copies() {
+        if (pending_copies.empty()) return;
+
+        struct UniqueTarget {
+            ID3D12Resource* res;
+            D3D12_RESOURCE_STATES after_state;
+            bool needs_pre_barrier;
+        };
+        std::vector<UniqueTarget> unique_targets;
+        unique_targets.reserve(pending_copies.size());
+        for (const auto& op : pending_copies) {
+            bool found = false;
+            for (auto& ut : unique_targets) {
+                if (ut.res == op.dst) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                unique_targets.push_back({op.dst, op.after_state, op.needs_pre_barrier});
+            }
+        }
+
+        std::vector<D3D12_RESOURCE_BARRIER> pre_barriers;
+        pre_barriers.reserve(unique_targets.size());
+        for (const auto& ut : unique_targets) {
+            if (!ut.needs_pre_barrier) continue;
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {ut.res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            ut.after_state, D3D12_RESOURCE_STATE_COPY_DEST};
+            pre_barriers.push_back(b);
+        }
+        if (!pre_barriers.empty()) {
+            cmd_list->ResourceBarrier(static_cast<UINT>(pre_barriers.size()), pre_barriers.data());
+        }
+
+        for (const auto& op : pending_copies) {
+            cmd_list->CopyBufferRegion(op.dst, op.dst_offset, staging_buf.resource.Get(), op.src_offset, op.size);
+        }
+
+        std::vector<D3D12_RESOURCE_BARRIER> post_barriers;
+        post_barriers.reserve(unique_targets.size());
+        for (const auto& ut : unique_targets) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {ut.res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COPY_DEST, ut.after_state};
+            post_barriers.push_back(b);
+        }
+        if (!post_barriers.empty()) {
+            cmd_list->ResourceBarrier(static_cast<UINT>(post_barriers.size()), post_barriers.data());
+        }
+
+        pending_copies.clear();
+        staging_cursor = 0;
+    }
+
+    void flush_pending_copies_immediate() {
+        if (pending_copies.empty()) return;
+        dx_check(cmd_alloc->Reset(), "cmd_alloc->Reset(flush)");
+        dx_check(cmd_list->Reset(cmd_alloc.Get(), nullptr), "cmd_list->Reset(flush)");
+        record_pending_copies();
+        dx_check(cmd_list->Close(), "cmd_list->Close(flush)");
+        ID3D12CommandList* lists[] = {cmd_list.Get()};
+        cmd_queue->ExecuteCommandLists(1, lists);
+        wait_gpu();
+    }
+
+    void ensure_staging(UINT64 needed) {
+        UINT64 aligned = (staging_cursor + 15ull) & ~15ull;
+        if (staging_buf.resource && aligned + needed <= staging_buf.size) {
+            return;
+        }
+        if (!pending_copies.empty()) {
+            flush_pending_copies_immediate();
+        }
+        if (!staging_buf.resource || needed > staging_buf.size) {
+            staging_buf.release();
+            UINT64 cap = std::max<UINT64>(needed * 2, 16ull * 1024ull * 1024ull);
+            staging_buf = create_upload_buffer(cap);
+        }
+        staging_cursor = 0;
+    }
+
+    void queue_buffer_copy(ID3D12Resource* dst, UINT64 dst_off, const void* src, UINT64 bytes,
+                           D3D12_RESOURCE_STATES after_state, bool needs_pre_barrier) {
+        if (bytes == 0 || !dst || !src) return;
+        ensure_staging(bytes);
+        UINT64 src_off = (staging_cursor + 15ull) & ~15ull;
+        std::memcpy(static_cast<uint8_t*>(staging_buf.mapped) + src_off, src, static_cast<size_t>(bytes));
+        staging_cursor = src_off + bytes;
+        pending_copies.push_back({dst, dst_off, src_off, bytes, after_state, needs_pre_barrier});
+    }
+
     void clear_scene_cache() {
         wait_gpu();
+        pending_copies.clear();
+        staging_cursor = 0;
         gpu_meshes.clear();
     }
 
     void upload_full_mesh(MeshId mesh_id, const HalfEdgeMesh& mesh, const FalloffCallback& falloff_fn) {
-        wait_gpu();
+        if (gpu_meshes.find(mesh_id) != gpu_meshes.end()) {
+            flush_pending_copies_immediate();
+            wait_gpu();
+        }
         DxMesh dm;
         dm.cpu_cache = mesh.triangulate();
         dm.synced_generation = mesh.generation;
@@ -589,18 +717,23 @@ struct D3D12Backend::Impl {
             v.falloff_weight = (weights && i < weights->size()) ? (*weights)[i] : 0.0f;
         }
         if (!dm.cpu_vertices.empty()) {
-            dm.vertex_buf = create_upload_buffer(dm.cpu_vertices.size() * sizeof(GpuVertex));
-            std::memcpy(dm.vertex_buf.mapped, dm.cpu_vertices.data(), dm.cpu_vertices.size() * sizeof(GpuVertex));
+            UINT64 bytes = dm.cpu_vertices.size() * sizeof(GpuVertex);
+            dm.vertex_buf = create_default_buffer(bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            queue_buffer_copy(dm.vertex_buf.resource.Get(), 0, dm.cpu_vertices.data(), bytes,
+                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, false);
         }
         if (!dm.cpu_cache.indices.empty()) {
-            dm.index_buf = create_upload_buffer(dm.cpu_cache.indices.size() * sizeof(uint32_t));
-            std::memcpy(dm.index_buf.mapped, dm.cpu_cache.indices.data(), dm.cpu_cache.indices.size() * sizeof(uint32_t));
+            UINT64 bytes = dm.cpu_cache.indices.size() * sizeof(uint32_t);
+            dm.index_buf = create_default_buffer(bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            queue_buffer_copy(dm.index_buf.resource.Get(), 0, dm.cpu_cache.indices.data(), bytes,
+                              D3D12_RESOURCE_STATE_INDEX_BUFFER, false);
             dm.index_count = static_cast<uint32_t>(dm.cpu_cache.indices.size());
         }
         if (!dm.cpu_cache.wireframe_positions.empty()) {
-            dm.wire_buf = create_upload_buffer(dm.cpu_cache.wireframe_positions.size() * sizeof(float) * 3);
-            std::memcpy(dm.wire_buf.mapped, dm.cpu_cache.wireframe_positions.data(),
-                        dm.cpu_cache.wireframe_positions.size() * sizeof(float) * 3);
+            UINT64 bytes = dm.cpu_cache.wireframe_positions.size() * sizeof(float) * 3;
+            dm.wire_buf = create_default_buffer(bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            queue_buffer_copy(dm.wire_buf.resource.Get(), 0, dm.cpu_cache.wireframe_positions.data(), bytes,
+                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, false);
             dm.wire_vertex_count = static_cast<uint32_t>(dm.cpu_cache.wireframe_positions.size());
         }
         gpu_meshes[mesh_id] = std::move(dm);
@@ -608,9 +741,14 @@ struct D3D12Backend::Impl {
     }
 
     void sync_scene(Scene& scene, const FalloffCallback& falloff_fn) {
+        bool any_removed = false;
         for (auto it = gpu_meshes.begin(); it != gpu_meshes.end();) {
             if (!scene.meshes.contains(it->first)) {
-                wait_gpu();
+                if (!any_removed) {
+                    flush_pending_copies_immediate();
+                    wait_gpu();
+                    any_removed = true;
+                }
                 it = gpu_meshes.erase(it);
             } else {
                 ++it;
@@ -637,11 +775,11 @@ struct D3D12Backend::Impl {
                         std::memcpy(dm.cpu_vertices[i].normal, dm.cpu_cache.normals[i].data(), 12);
                         if (weights && i < weights->size()) dm.cpu_vertices[i].falloff_weight = (*weights)[i];
                     }
-                    if (dm.vertex_buf.mapped) {
-                        size_t off = s * sizeof(GpuVertex);
-                        size_t len = (e - s) * sizeof(GpuVertex);
-                        std::memcpy(static_cast<uint8_t*>(dm.vertex_buf.mapped) + off,
-                                    dm.cpu_vertices.data() + s, len);
+                    if (dm.vertex_buf.resource) {
+                        UINT64 off = s * sizeof(GpuVertex);
+                        UINT64 len = (e - s) * sizeof(GpuVertex);
+                        queue_buffer_copy(dm.vertex_buf.resource.Get(), off, dm.cpu_vertices.data() + s, len,
+                                          D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
                         pending_dirty_bytes += len;
                         ++pending_dirty_chunks;
                     }
@@ -649,20 +787,22 @@ struct D3D12Backend::Impl {
                 for (size_t chunk : upd.wireframe_chunks) {
                     size_t s = chunk * kDirtyChunkSize;
                     size_t e = std::min(s + kDirtyChunkSize, dm.cpu_cache.wireframe_positions.size());
-                    if (s >= e || !dm.wire_buf.mapped) continue;
-                    size_t off = s * sizeof(float) * 3;
-                    size_t len = (e - s) * sizeof(float) * 3;
-                    std::memcpy(static_cast<uint8_t*>(dm.wire_buf.mapped) + off,
-                                dm.cpu_cache.wireframe_positions.data() + s, len);
+                    if (s >= e || !dm.wire_buf.resource) continue;
+                    UINT64 off = s * sizeof(float) * 3;
+                    UINT64 len = (e - s) * sizeof(float) * 3;
+                    queue_buffer_copy(dm.wire_buf.resource.Get(), off,
+                                      dm.cpu_cache.wireframe_positions.data() + s, len,
+                                      D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
                     pending_dirty_bytes += len;
                     ++pending_dirty_chunks;
                 }
                 ++pending_partial_uploads;
                 mesh.clear_dirty();
-            } else if (weights && weights->size() == dm.cpu_vertices.size() && dm.vertex_buf.mapped) {
+            } else if (weights && weights->size() == dm.cpu_vertices.size() && dm.vertex_buf.resource) {
                 for (size_t i = 0; i < dm.cpu_vertices.size(); ++i) dm.cpu_vertices[i].falloff_weight = (*weights)[i];
-                size_t len = dm.cpu_vertices.size() * sizeof(GpuVertex);
-                std::memcpy(dm.vertex_buf.mapped, dm.cpu_vertices.data(), len);
+                UINT64 len = dm.cpu_vertices.size() * sizeof(GpuVertex);
+                queue_buffer_copy(dm.vertex_buf.resource.Get(), 0, dm.cpu_vertices.data(), len,
+                                  D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
                 pending_dirty_bytes += len;
                 ++pending_partial_uploads;
             }
@@ -671,18 +811,23 @@ struct D3D12Backend::Impl {
 
     void set_selection_overlay(const std::vector<OverlayVertex>& tris,
                                const std::vector<OverlayVertex>& lines) {
-        wait_gpu();
         overlay_tri_count = static_cast<uint32_t>(tris.size());
         if (!tris.empty()) {
             UINT64 bytes = tris.size() * sizeof(OverlayVertex);
-            if (overlay_tri_buf.size < bytes) overlay_tri_buf = create_upload_buffer(bytes);
-            std::memcpy(overlay_tri_buf.mapped, tris.data(), bytes);
+            if (overlay_tri_buf.size < bytes) {
+                wait_gpu();
+                overlay_tri_buf = create_upload_buffer(bytes * 2);
+            }
+            std::memcpy(overlay_tri_buf.mapped, tris.data(), static_cast<size_t>(bytes));
         }
         overlay_line_count = static_cast<uint32_t>(lines.size());
         if (!lines.empty()) {
             UINT64 bytes = lines.size() * sizeof(OverlayVertex);
-            if (overlay_line_buf.size < bytes) overlay_line_buf = create_upload_buffer(bytes);
-            std::memcpy(overlay_line_buf.mapped, lines.data(), bytes);
+            if (overlay_line_buf.size < bytes) {
+                wait_gpu();
+                overlay_line_buf = create_upload_buffer(bytes * 2);
+            }
+            std::memcpy(overlay_line_buf.mapped, lines.data(), static_cast<size_t>(bytes));
         }
     }
 
@@ -718,6 +863,18 @@ struct D3D12Backend::Impl {
         frame.key_light_dir_intensity = {light_dir.x, light_dir.y, light_dir.z, light_int};
         frame.key_light_color_mode = {light_col[0], light_col[1], light_col[2],
                                       static_cast<float>(static_cast<uint32_t>(scene.shading_mode))};
+        frame.grid_params_0 = {
+            cfg.grid.minor_spacing,
+            cfg.grid.major_spacing,
+            cfg.grid.macro_spacing,
+            cfg.grid.extent,
+        };
+        frame.grid_params_1 = {
+            cfg.grid.infinite ? 1.0f : 0.0f,
+            cfg.grid.fade_distance,
+            cfg.grid.opacity,
+            cfg.grid.show_axes ? 1.0f : 0.0f,
+        };
         std::memcpy(frame_cb.mapped, &frame, sizeof(FrameUniforms));
 
         using BatchKey = std::pair<MeshId, MaterialId>;
@@ -754,11 +911,14 @@ struct D3D12Backend::Impl {
         if (!flat_inst.empty()) {
             UINT64 bytes = flat_inst.size() * sizeof(GpuInstance);
             if (instance_buf.size < bytes) instance_buf = create_upload_buffer(bytes * 2);
-            std::memcpy(instance_buf.mapped, flat_inst.data(), bytes);
+            std::memcpy(instance_buf.mapped, flat_inst.data(), static_cast<size_t>(bytes));
         }
 
         dx_check(cmd_alloc->Reset(), "cmd_alloc->Reset");
         dx_check(cmd_list->Reset(cmd_alloc.Get(), nullptr), "cmd_list->Reset");
+
+        // Flush any queued staging DMA uploads into D3D12_HEAP_TYPE_DEFAULT VRAM before rendering.
+        record_pending_copies();
 
         auto barrier = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
             D3D12_RESOURCE_BARRIER b{};
@@ -777,7 +937,7 @@ struct D3D12Backend::Impl {
 
         auto rtv0 = rtv_heap->GetCPUDescriptorHandleForHeapStart();
         auto dsv0 = dsv_heap->GetCPUDescriptorHandleForHeapStart();
-        const float clear_col[4] = {0.032f, 0.036f, 0.044f, 1.0f};
+        const float clear_col[4] = {cfg.bg_color[0], cfg.bg_color[1], cfg.bg_color[2], 1.0f};
         cmd_list->ClearRenderTargetView(rtv0, clear_col, 0, nullptr);
         cmd_list->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
         cmd_list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);

@@ -151,6 +151,9 @@ struct Mat4 {
     static Mat4 perspective_rh_zo(float fov_y_rad, float aspect, float z_near, float z_far);
     // Vulkan clip-space perspective (flips Y so screen-up matches right-handed world +Y).
     static Mat4 perspective_rh_vk(float fov_y_rad, float aspect, float z_near, float z_far);
+    // Right-handed orthographic with [0, 1] depth range (Vulkan / DirectX 12).
+    static Mat4 ortho_rh_zo(float left, float right, float bottom, float top, float z_near, float z_far);
+    static Mat4 ortho_rh_vk(float left, float right, float bottom, float top, float z_near, float z_far);
 
     Mat4 operator*(const Mat4& rhs) const;
     Vec4 operator*(const Vec4& v) const;

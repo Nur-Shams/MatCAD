@@ -99,6 +99,13 @@ struct GpuMesh {
     }
 };
 
+struct PendingBufferCopy {
+    VkBuffer dst = VK_NULL_HANDLE;
+    VkDeviceSize dst_offset = 0;
+    VkDeviceSize src_offset = 0;
+    VkDeviceSize size = 0;
+};
+
 } // namespace
 
 struct VulkanBackend::Impl {
@@ -148,6 +155,10 @@ struct VulkanBackend::Impl {
     VkPipeline tonemap_pipe = VK_NULL_HANDLE;
 
     std::unordered_map<MeshId, GpuMesh> gpu_meshes;
+    AllocatedBuffer staging_buf;
+    VkDeviceSize staging_cursor = 0;
+    std::vector<PendingBufferCopy> pending_copies;
+
     AllocatedBuffer instance_buf;
     AllocatedBuffer overlay_tri_buf;
     uint32_t overlay_tri_count = 0;
@@ -171,7 +182,9 @@ struct VulkanBackend::Impl {
     ~Impl() {
         if (device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device);
+            pending_copies.clear();
             clear_scene_cache();
+            staging_buf.destroy(device);
             instance_buf.destroy(device);
             overlay_tri_buf.destroy(device);
             overlay_line_buf.destroy(device);
@@ -362,6 +375,7 @@ struct VulkanBackend::Impl {
         backend_info.adapter_name = best_props.deviceName;
         backend_info.api_version = std::to_string(v_major) + "." + std::to_string(v_minor) + "." + std::to_string(v_patch);
         backend_info.is_software = (best_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+        backend_info.device_local_vram = true;
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -1017,8 +1031,79 @@ struct VulkanBackend::Impl {
         create_targets(w, h);
     }
 
+    void flush_pending_copies_immediate() {
+        if (pending_copies.empty()) return;
+        vk_check(vkWaitForFences(device, 1, &render_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(flush)");
+        vk_check(vkResetFences(device, 1, &render_fence), "vkResetFences(flush)");
+        vk_check(vkResetCommandBuffer(cmd_buf, 0), "vkResetCommandBuffer(flush)");
+
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd_buf, &cbbi), "vkBeginCommandBuffer(flush)");
+        record_pending_copies(cmd_buf);
+        vk_check(vkEndCommandBuffer(cmd_buf), "vkEndCommandBuffer(flush)");
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf;
+        vk_check(vkQueueSubmit(queue, 1, &si, render_fence), "vkQueueSubmit(flush)");
+        vk_check(vkWaitForFences(device, 1, &render_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(flush_end)");
+    }
+
+    void ensure_staging(VkDeviceSize needed) {
+        VkDeviceSize aligned = (staging_cursor + 15) & ~VkDeviceSize(15);
+        if (staging_buf.buffer != VK_NULL_HANDLE && aligned + needed <= staging_buf.size) {
+            return;
+        }
+        if (!pending_copies.empty()) {
+            flush_pending_copies_immediate();
+        }
+        if (staging_buf.buffer == VK_NULL_HANDLE || needed > staging_buf.size) {
+            staging_buf.destroy(device);
+            VkDeviceSize cap = std::max<VkDeviceSize>(needed * 2, 16ull * 1024ull * 1024ull);
+            staging_buf = create_buffer(
+                cap,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                true);
+        }
+        staging_cursor = 0;
+    }
+
+    void queue_buffer_copy(VkBuffer dst, VkDeviceSize dst_off, const void* src, VkDeviceSize bytes) {
+        if (bytes == 0 || dst == VK_NULL_HANDLE || !src) return;
+        ensure_staging(bytes);
+        VkDeviceSize src_off = (staging_cursor + 15) & ~VkDeviceSize(15);
+        std::memcpy(static_cast<uint8_t*>(staging_buf.mapped) + src_off, src, static_cast<size_t>(bytes));
+        staging_cursor = src_off + bytes;
+        pending_copies.push_back({dst, dst_off, src_off, bytes});
+    }
+
+    void record_pending_copies(VkCommandBuffer cb) {
+        if (pending_copies.empty()) return;
+        for (const auto& op : pending_copies) {
+            VkBufferCopy region{op.src_offset, op.dst_offset, op.size};
+            vkCmdCopyBuffer(cb, staging_buf.buffer, op.dst, 1, &region);
+        }
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        vkCmdPipelineBarrier(
+            cb,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+        pending_copies.clear();
+        staging_cursor = 0;
+    }
+
     void clear_scene_cache() {
         vkDeviceWaitIdle(device);
+        pending_copies.clear();
+        staging_cursor = 0;
         for (auto& [id, gm] : gpu_meshes) gm.destroy(device);
         gpu_meshes.clear();
     }
@@ -1026,6 +1111,7 @@ struct VulkanBackend::Impl {
     void upload_full_mesh(MeshId mesh_id, const HalfEdgeMesh& mesh, const FalloffCallback& falloff_fn) {
         auto it = gpu_meshes.find(mesh_id);
         if (it != gpu_meshes.end()) {
+            flush_pending_copies_immediate();
             vkDeviceWaitIdle(device);
             it->second.destroy(device);
             gpu_meshes.erase(it);
@@ -1048,22 +1134,34 @@ struct VulkanBackend::Impl {
             v.falloff_weight = (weights && i < weights->size()) ? (*weights)[i] : 0.0f;
         }
 
-        VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        // Allocate mesh buffers in DEVICE_LOCAL VRAM and DMA-stage via transfer copies.
         if (!gm.cpu_vertices.empty()) {
             VkDeviceSize bytes = gm.cpu_vertices.size() * sizeof(GpuVertex);
-            gm.vertex_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
-            std::memcpy(gm.vertex_buf.mapped, gm.cpu_vertices.data(), bytes);
+            gm.vertex_buf = create_buffer(
+                bytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false);
+            queue_buffer_copy(gm.vertex_buf.buffer, 0, gm.cpu_vertices.data(), bytes);
         }
         if (!gm.cpu_cache.indices.empty()) {
             VkDeviceSize bytes = gm.cpu_cache.indices.size() * sizeof(uint32_t);
-            gm.index_buf = create_buffer(bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_coh, true);
-            std::memcpy(gm.index_buf.mapped, gm.cpu_cache.indices.data(), bytes);
+            gm.index_buf = create_buffer(
+                bytes,
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false);
+            queue_buffer_copy(gm.index_buf.buffer, 0, gm.cpu_cache.indices.data(), bytes);
             gm.index_count = static_cast<uint32_t>(gm.cpu_cache.indices.size());
         }
         if (!gm.cpu_cache.wireframe_positions.empty()) {
             VkDeviceSize bytes = gm.cpu_cache.wireframe_positions.size() * sizeof(float) * 3;
-            gm.wire_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
-            std::memcpy(gm.wire_buf.mapped, gm.cpu_cache.wireframe_positions.data(), bytes);
+            gm.wire_buf = create_buffer(
+                bytes,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false);
+            queue_buffer_copy(gm.wire_buf.buffer, 0, gm.cpu_cache.wireframe_positions.data(), bytes);
             gm.wire_vertex_count = static_cast<uint32_t>(gm.cpu_cache.wireframe_positions.size());
         }
 
@@ -1073,9 +1171,14 @@ struct VulkanBackend::Impl {
 
     void sync_scene(Scene& scene, const FalloffCallback& falloff_fn) {
         // Drop GPU meshes no longer present in scene.
+        bool any_removed = false;
         for (auto it = gpu_meshes.begin(); it != gpu_meshes.end();) {
             if (!scene.meshes.contains(it->first)) {
-                vkDeviceWaitIdle(device);
+                if (!any_removed) {
+                    flush_pending_copies_immediate();
+                    vkDeviceWaitIdle(device);
+                    any_removed = true;
+                }
                 it->second.destroy(device);
                 it = gpu_meshes.erase(it);
             } else {
@@ -1111,11 +1214,10 @@ struct VulkanBackend::Impl {
                         std::memcpy(v.normal, gm.cpu_cache.normals[i].data(), 12);
                         if (weights && i < weights->size()) v.falloff_weight = (*weights)[i];
                     }
-                    if (gm.vertex_buf.mapped) {
-                        size_t byte_off = start * sizeof(GpuVertex);
-                        size_t byte_len = (end - start) * sizeof(GpuVertex);
-                        std::memcpy(static_cast<uint8_t*>(gm.vertex_buf.mapped) + byte_off,
-                                    gm.cpu_vertices.data() + start, byte_len);
+                    if (gm.vertex_buf.buffer != VK_NULL_HANDLE) {
+                        VkDeviceSize byte_off = start * sizeof(GpuVertex);
+                        VkDeviceSize byte_len = (end - start) * sizeof(GpuVertex);
+                        queue_buffer_copy(gm.vertex_buf.buffer, byte_off, gm.cpu_vertices.data() + start, byte_len);
                         pending_dirty_bytes += byte_len;
                         ++pending_dirty_chunks;
                     }
@@ -1125,23 +1227,22 @@ struct VulkanBackend::Impl {
                 for (size_t chunk : upd.wireframe_chunks) {
                     size_t start = chunk * kDirtyChunkSize;
                     size_t end = std::min(start + kDirtyChunkSize, total_wires);
-                    if (start >= end || !gm.wire_buf.mapped) continue;
-                    size_t byte_off = start * sizeof(float) * 3;
-                    size_t byte_len = (end - start) * sizeof(float) * 3;
-                    std::memcpy(static_cast<uint8_t*>(gm.wire_buf.mapped) + byte_off,
-                                gm.cpu_cache.wireframe_positions.data() + start, byte_len);
+                    if (start >= end || gm.wire_buf.buffer == VK_NULL_HANDLE) continue;
+                    VkDeviceSize byte_off = start * sizeof(float) * 3;
+                    VkDeviceSize byte_len = (end - start) * sizeof(float) * 3;
+                    queue_buffer_copy(gm.wire_buf.buffer, byte_off, gm.cpu_cache.wireframe_positions.data() + start, byte_len);
                     pending_dirty_bytes += byte_len;
                     ++pending_dirty_chunks;
                 }
 
                 ++pending_partial_uploads;
                 mesh.clear_dirty();
-            } else if (weights && weights->size() == gm.cpu_vertices.size() && gm.vertex_buf.mapped) {
+            } else if (weights && weights->size() == gm.cpu_vertices.size() && gm.vertex_buf.buffer != VK_NULL_HANDLE) {
                 for (size_t i = 0; i < gm.cpu_vertices.size(); ++i) {
                     gm.cpu_vertices[i].falloff_weight = (*weights)[i];
                 }
-                size_t bytes = gm.cpu_vertices.size() * sizeof(GpuVertex);
-                std::memcpy(gm.vertex_buf.mapped, gm.cpu_vertices.data(), bytes);
+                VkDeviceSize bytes = gm.cpu_vertices.size() * sizeof(GpuVertex);
+                queue_buffer_copy(gm.vertex_buf.buffer, 0, gm.cpu_vertices.data(), bytes);
                 pending_dirty_bytes += bytes;
                 ++pending_partial_uploads;
             }
@@ -1150,15 +1251,15 @@ struct VulkanBackend::Impl {
 
     void set_selection_overlay(const std::vector<OverlayVertex>& tris,
                                const std::vector<OverlayVertex>& lines) {
-        vkDeviceWaitIdle(device);
         VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
         overlay_tri_count = static_cast<uint32_t>(tris.size());
         if (!tris.empty()) {
             VkDeviceSize bytes = tris.size() * sizeof(OverlayVertex);
             if (overlay_tri_buf.size < bytes) {
+                vkDeviceWaitIdle(device);
                 overlay_tri_buf.destroy(device);
-                overlay_tri_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+                overlay_tri_buf = create_buffer(bytes * 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
             }
             std::memcpy(overlay_tri_buf.mapped, tris.data(), bytes);
         }
@@ -1167,8 +1268,9 @@ struct VulkanBackend::Impl {
         if (!lines.empty()) {
             VkDeviceSize bytes = lines.size() * sizeof(OverlayVertex);
             if (overlay_line_buf.size < bytes) {
+                vkDeviceWaitIdle(device);
                 overlay_line_buf.destroy(device);
-                overlay_line_buf = create_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
+                overlay_line_buf = create_buffer(bytes * 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, true);
             }
             std::memcpy(overlay_line_buf.mapped, lines.data(), bytes);
         }
@@ -1191,12 +1293,8 @@ struct VulkanBackend::Impl {
         pending_dirty_bytes = 0;
 
         float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
-        Mat4 view = scene.camera.view_matrix();
-        Mat4 proj_zo = scene.camera.projection_matrix(aspect);
-        Mat4 proj_vk = Mat4::perspective_rh_vk(scene.camera.fov_y, aspect,
-                                               scene.camera.near_plane, scene.camera.far_plane);
-        Mat4 vp_vk = proj_vk * view;
-        Frustum frustum = Frustum::from_view_proj(proj_zo * view);
+        Mat4 vp_vk = scene.camera.view_proj_vk(aspect);
+        Frustum frustum = Frustum::from_view_proj(scene.camera.view_proj(aspect));
 
         // Key light
         Vec3 light_dir = Vec3{-0.52f, -0.78f, -0.35f}.normalized();
@@ -1214,6 +1312,18 @@ struct VulkanBackend::Impl {
         frame.key_light_dir_intensity = {light_dir.x, light_dir.y, light_dir.z, light_int};
         frame.key_light_color_mode = {light_col[0], light_col[1], light_col[2],
                                       static_cast<float>(static_cast<uint32_t>(scene.shading_mode))};
+        frame.grid_params_0 = {
+            cfg.grid.minor_spacing,
+            cfg.grid.major_spacing,
+            cfg.grid.macro_spacing,
+            cfg.grid.extent,
+        };
+        frame.grid_params_1 = {
+            cfg.grid.infinite ? 1.0f : 0.0f,
+            cfg.grid.fade_distance,
+            cfg.grid.opacity,
+            cfg.grid.show_axes ? 1.0f : 0.0f,
+        };
         std::memcpy(frame_ubo.mapped, &frame, sizeof(FrameUniforms));
 
         // Frustum culling & batching by (MeshId, MaterialId)
@@ -1288,12 +1398,15 @@ struct VulkanBackend::Impl {
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd_buf, &cbbi), "vkBeginCommandBuffer");
 
+        // Flush any queued staging DMA uploads into DEVICE_LOCAL VRAM before rendering.
+        record_pending_copies(cmd_buf);
+
         VkViewport viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         VkRect2D scissor{{0, 0}, {width, height}};
 
         // --- Pass 1: HDR 3D Scene ---
         VkClearValue clears[2]{};
-        clears[0].color = {{0.032f, 0.036f, 0.044f, 1.0f}};
+        clears[0].color = {{cfg.bg_color[0], cfg.bg_color[1], cfg.bg_color[2], 1.0f}};
         clears[1].depthStencil = {1.0f, 0};
 
         VkRenderPassBeginInfo rp1{};

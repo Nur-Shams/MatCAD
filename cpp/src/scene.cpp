@@ -6,22 +6,90 @@
 
 namespace matcad {
 
+void OrbitCamera::set_view_type(CameraViewType type) {
+    view_type = type;
+    switch (type) {
+        case CameraViewType::Perspective:
+            orthographic = false;
+            yaw = 0.62f;
+            pitch = 0.36f;
+            break;
+        case CameraViewType::Top:
+            orthographic = true;
+            yaw = 0.0f;
+            pitch = 1.5707f;
+            break;
+        case CameraViewType::Bottom:
+            orthographic = true;
+            yaw = 0.0f;
+            pitch = -1.5707f;
+            break;
+        case CameraViewType::Front:
+            orthographic = true;
+            yaw = 0.0f;
+            pitch = 0.0f;
+            break;
+        case CameraViewType::Back:
+            orthographic = true;
+            yaw = kPi;
+            pitch = 0.0f;
+            break;
+        case CameraViewType::Right:
+            orthographic = true;
+            yaw = kPi * 0.5f;
+            pitch = 0.0f;
+            break;
+        case CameraViewType::Left:
+            orthographic = true;
+            yaw = -kPi * 0.5f;
+            pitch = 0.0f;
+            break;
+    }
+}
+
 Vec3 OrbitCamera::eye() const {
     float cp = std::cos(pitch);
     Vec3 offset = Vec3{std::sin(yaw) * cp, std::sin(pitch), std::cos(yaw) * cp} * distance;
     return target + offset;
 }
 
+Vec3 OrbitCamera::up_vector() const {
+    if (std::abs(pitch) > 1.55f) {
+        return pitch > 0.0f ? Vec3{0.0f, 0.0f, -1.0f} : Vec3{0.0f, 0.0f, 1.0f};
+    }
+    return Vec3::unit_y();
+}
+
 Mat4 OrbitCamera::view_matrix() const {
-    return Mat4::look_at_rh(eye(), target, Vec3::unit_y());
+    return Mat4::look_at_rh(eye(), target, up_vector());
 }
 
 Mat4 OrbitCamera::projection_matrix(float aspect) const {
-    return Mat4::perspective_rh_zo(fov_y, std::max(aspect, 0.01f), near_plane, far_plane);
+    float a = std::max(aspect, 0.01f);
+    if (orthographic) {
+        float half_h = std::max(distance * std::tan(fov_y * 0.5f), 0.05f);
+        float half_w = half_h * a;
+        return Mat4::ortho_rh_zo(-half_w, half_w, -half_h, half_h, -far_plane * 0.5f, far_plane);
+    }
+    return Mat4::perspective_rh_zo(fov_y, a, near_plane, far_plane);
+}
+
+Mat4 OrbitCamera::projection_matrix_vk(float aspect) const {
+    float a = std::max(aspect, 0.01f);
+    if (orthographic) {
+        float half_h = std::max(distance * std::tan(fov_y * 0.5f), 0.05f);
+        float half_w = half_h * a;
+        return Mat4::ortho_rh_vk(-half_w, half_w, -half_h, half_h, -far_plane * 0.5f, far_plane);
+    }
+    return Mat4::perspective_rh_vk(fov_y, a, near_plane, far_plane);
 }
 
 Mat4 OrbitCamera::view_proj(float aspect) const {
     return projection_matrix(aspect) * view_matrix();
+}
+
+Mat4 OrbitCamera::view_proj_vk(float aspect) const {
+    return projection_matrix_vk(aspect) * view_matrix();
 }
 
 std::optional<Ray> OrbitCamera::screen_ray(float ndc_x, float ndc_y, float aspect) const {
@@ -45,6 +113,11 @@ void OrbitCamera::frame_bounds(const Aabb& bounds) {
 }
 
 void OrbitCamera::orbit(float delta_yaw, float delta_pitch) {
+    if (orthographic) {
+        // Orbiting an ortho view transitions smoothly to Perspective just like Modo!
+        orthographic = false;
+        view_type = CameraViewType::Perspective;
+    }
     yaw -= delta_yaw;
     pitch = std::clamp(pitch + delta_pitch, -1.54f, 1.54f);
 }
@@ -52,7 +125,8 @@ void OrbitCamera::orbit(float delta_yaw, float delta_pitch) {
 void OrbitCamera::pan(float delta_x, float delta_y) {
     Vec3 e = eye();
     Vec3 forward = (target - e).normalize_or_zero();
-    Vec3 right = forward.cross(Vec3::unit_y()).normalize_or_zero();
+    Vec3 up_ref = up_vector();
+    Vec3 right = forward.cross(up_ref).normalize_or_zero();
     Vec3 up = right.cross(forward).normalize_or_zero();
     float scale = distance * 0.0018f;
     target += (-right * delta_x + up * delta_y) * scale;

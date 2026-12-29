@@ -85,6 +85,7 @@ public:
     const T& operator[](Key key) const { return slots_[key.index].value; }
 
     size_t size() const noexcept { return size_; }
+    size_t slot_count() const noexcept { return slots_.size(); }
     bool empty() const noexcept { return size_ == 0; }
     void reserve(size_t n) { slots_.reserve(n); }
     void clear() {
