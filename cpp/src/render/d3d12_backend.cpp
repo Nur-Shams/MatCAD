@@ -1,4 +1,5 @@
 #include "matcad/d3d12_backend.hpp"
+#include "matcad/thread_pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -170,6 +171,16 @@ struct D3D12Backend::Impl {
     uint32_t pending_dirty_chunks = 0;
     uint64_t pending_dirty_bytes = 0;
 
+    struct DxPaneSwapchain {
+        HWND hwnd = nullptr;
+        ComPtr<IDXGISwapChain3> swapchain;
+        ComPtr<ID3D12DescriptorHeap> rtv_heap;
+        ComPtr<ID3D12Resource> buffers[2];
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    std::unordered_map<int, DxPaneSwapchain> pane_swapchains;
+
     Impl(uint32_t w, uint32_t h, const std::filesystem::path& sdir)
         : width(std::max(w, 1u)), height(std::max(h, 1u)), shader_dir(sdir) {
         init_d3d12();
@@ -179,6 +190,7 @@ struct D3D12Backend::Impl {
 
     ~Impl() {
         wait_gpu();
+        pane_swapchains.clear();
         pending_copies.clear();
         staging_buf.release();
         if (fence_event) CloseHandle(fence_event);
@@ -836,9 +848,87 @@ struct D3D12Backend::Impl {
         }
     }
 
+    void destroy_swapchain_resources(DxPaneSwapchain& sc) {
+        sc.buffers[0].Reset();
+        sc.buffers[1].Reset();
+        sc.rtv_heap.Reset();
+        sc.swapchain.Reset();
+        sc.w = sc.h = 0;
+    }
+
+    bool rebuild_swapchain_rtvs(DxPaneSwapchain& sc) {
+        if (!sc.swapchain) return false;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 2;
+        if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&sc.rtv_heap)))) return false;
+        auto h = sc.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < 2; ++i) {
+            if (FAILED(sc.swapchain->GetBuffer(i, IID_PPV_ARGS(&sc.buffers[i])))) return false;
+            device->CreateRenderTargetView(sc.buffers[i].Get(), nullptr, h);
+            h.ptr += rtv_inc;
+        }
+        return true;
+    }
+
+    bool attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) {
+        if (!native_handle || !factory || !cmd_queue) return false;
+        detach_native_surface(pane_id);
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(native_handle));
+        DxPaneSwapchain sc;
+        sc.hwnd = hwnd;
+        sc.w = std::max(w, 1u);
+        sc.h = std::max(h, 1u);
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width = sc.w;
+        sd.Height = sc.h;
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ComPtr<IDXGISwapChain1> sc1;
+        if (FAILED(factory->CreateSwapChainForHwnd(cmd_queue.Get(), hwnd, &sd, nullptr, nullptr, &sc1))) {
+            return false;
+        }
+        if (FAILED(sc1.As(&sc.swapchain))) return false;
+        if (!rebuild_swapchain_rtvs(sc)) return false;
+        pane_swapchains[pane_id] = std::move(sc);
+        return true;
+    }
+
+    void detach_native_surface(int pane_id) {
+        auto it = pane_swapchains.find(pane_id);
+        if (it == pane_swapchains.end()) return;
+        wait_gpu();
+        destroy_swapchain_resources(it->second);
+        pane_swapchains.erase(it);
+    }
+
+    bool has_native_surface(int pane_id) const {
+        return pane_swapchains.find(pane_id) != pane_swapchains.end();
+    }
+
+    RenderStats render_scene_to_surface(int pane_id, const Scene& scene,
+                                        std::optional<InstanceId> selected_instance,
+                                        const RenderGraphConfig& cfg) {
+        auto it = pane_swapchains.find(pane_id);
+        if (it == pane_swapchains.end()) {
+            return render_scene(scene, selected_instance, cfg);
+        }
+        return render_scene_impl(scene, selected_instance, cfg, &it->second);
+    }
+
     RenderStats render_scene(const Scene& scene,
                              std::optional<InstanceId> selected_instance,
                              const RenderGraphConfig& cfg) {
+        return render_scene_impl(scene, selected_instance, cfg, nullptr);
+    }
+
+    RenderStats render_scene_impl(const Scene& scene,
+                                  std::optional<InstanceId> /*selected_instance*/,
+                                  const RenderGraphConfig& cfg,
+                                  DxPaneSwapchain* target_sc) {
         auto t0 = std::chrono::steady_clock::now();
         RenderStats stats{};
         stats.shading_mode = scene.shading_mode;
@@ -853,13 +943,22 @@ struct D3D12Backend::Impl {
         Mat4 vp = scene.camera.view_proj(aspect);
         Frustum frustum = Frustum::from_view_proj(vp);
 
-        Vec3 light_dir = Vec3{-0.52f, -0.78f, -0.35f}.normalized();
-        std::array<float, 3> light_col = {1.0f, 0.98f, 0.94f};
-        float light_int = 3.2f;
+        float az = to_radians(cfg.lighting.light_azimuth_deg);
+        float el = to_radians(std::clamp(cfg.lighting.light_elevation_deg, 5.0f, 89.0f));
+        Vec3 to_light{std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az)};
+        Vec3 light_dir = (-to_light).normalized();
+        std::array<float, 3> light_col = cfg.lighting.key_color;
+        float light_int = cfg.lighting.key_intensity;
+        bool has_light = false;
+        bool any_light_enabled = false;
         scene.lights.for_each([&](LightId, const SceneLight& l) {
-            light_col = l.color;
-            light_int = l.intensity;
+            has_light = true;
+            bool en = cfg.render_preview_mode ? l.render_enabled : scene.is_light_viewport_visible(l);
+            if (en) any_light_enabled = true;
         });
+        if (has_light && !any_light_enabled) {
+            light_int = 0.0f;
+        }
 
         FrameUniforms frame{};
         frame.view_proj = vp.to_cols_array_2d();
@@ -899,33 +998,66 @@ struct D3D12Backend::Impl {
             to_lin(cfg.display.selection_color[2]),
             cfg.item_mode_active ? 1.0f : 0.0f,
         };
+        frame.lighting_params = {
+            cfg.lighting.ambient_strength,
+            cfg.lighting.specular_strength,
+            cfg.lighting.ao_strength,
+            1.0f,
+        };
         std::memcpy(frame_cb.mapped, &frame, sizeof(FrameUniforms));
 
         using BatchKey = std::pair<MeshId, MaterialId>;
-        std::map<BatchKey, std::vector<GpuInstance>> batches;
-        scene.instances.for_each([&](InstanceId inst_id, const SceneInstance& inst) {
-            if (!inst.visible) return;
-            auto mit = gpu_meshes.find(inst.mesh);
-            if (mit == gpu_meshes.end()) return;
-            ++stats.total_instances;
-            uint64_t tri_cnt = mit->second.index_count / 3;
-            stats.triangles_total += tri_cnt;
-            Mat4 model = inst.transform.to_matrix();
-            if (cfg.frustum_culling && !frustum.intersects_aabb(mit->second.cpu_cache.bounds.transform(model))) {
-                ++stats.culled_instances;
-                return;
-            }
-            ++stats.visible_instances;
-            stats.triangles += tri_cnt;
-            bool is_sel = (selected_instance && *selected_instance == inst_id) ||
-                          (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
-                           cfg.selected_instances.end());
+        struct CullItem {
+            bool valid = false;
+            bool visible = false;
+            uint64_t tri_cnt = 0;
+            BatchKey key{};
             GpuInstance gi{};
-            gi.model = model.to_cols_array_2d();
-            gi.meta = {is_sel ? 1.0f : 0.0f,
-                       cfg.show_falloff_heatmap ? 1.0f : 0.0f, 0.0f, 0.0f};
-            batches[{inst.mesh, inst.material}].push_back(gi);
+        };
+        std::vector<std::pair<InstanceId, const SceneInstance*>> flat_scene;
+        flat_scene.reserve(scene.instances.size());
+        scene.instances.for_each([&](InstanceId inst_id, const SceneInstance& inst) {
+            bool vis = cfg.render_preview_mode ? scene.is_instance_render_visible(inst)
+                                               : scene.is_instance_viewport_visible(inst);
+            if (!vis) return;
+            flat_scene.emplace_back(inst_id, &inst);
         });
+        std::vector<CullItem> cull_out(flat_scene.size());
+        ThreadPool::global().parallel_for(flat_scene.size(), 1024, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                InstanceId inst_id = flat_scene[i].first;
+                const SceneInstance& inst = *flat_scene[i].second;
+                auto mit = gpu_meshes.find(inst.mesh);
+                if (mit == gpu_meshes.end()) continue;
+                CullItem ci{};
+                ci.valid = true;
+                ci.tri_cnt = mit->second.index_count / 3;
+                Mat4 model = inst.transform.to_matrix();
+                if (cfg.frustum_culling && !frustum.intersects_aabb(mit->second.cpu_cache.bounds.transform(model))) {
+                    ci.visible = false;
+                    cull_out[i] = ci;
+                    continue;
+                }
+                ci.visible = true;
+                bool is_sel = (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
+                               cfg.selected_instances.end());
+                ci.gi.model = model.to_cols_array_2d();
+                ci.gi.meta = {is_sel ? 1.0f : 0.0f,
+                              cfg.show_falloff_heatmap ? 1.0f : 0.0f, 0.0f, 0.0f};
+                ci.key = {inst.mesh, inst.material};
+                cull_out[i] = ci;
+            }
+        });
+        std::map<BatchKey, std::vector<GpuInstance>> batches;
+        for (const auto& ci : cull_out) {
+            if (!ci.valid) continue;
+            ++stats.total_instances;
+            stats.triangles_total += ci.tri_cnt;
+            if (!ci.visible) { ++stats.culled_instances; continue; }
+            ++stats.visible_instances;
+            stats.triangles += ci.tri_cnt;
+            batches[ci.key].push_back(ci.gi);
+        }
 
         struct DrawBatch { MeshId mesh_id; MaterialId mat_id; uint32_t first; uint32_t count; };
         std::vector<GpuInstance> flat_inst;
@@ -939,6 +1071,22 @@ struct D3D12Backend::Impl {
             UINT64 bytes = flat_inst.size() * sizeof(GpuInstance);
             if (instance_buf.size < bytes) instance_buf = create_upload_buffer(bytes * 2);
             std::memcpy(instance_buf.mapped, flat_inst.data(), static_cast<size_t>(bytes));
+        }
+
+        if (target_sc && target_sc->swapchain && (target_sc->w != width || target_sc->h != height)) {
+            wait_gpu();
+            target_sc->buffers[0].Reset();
+            target_sc->buffers[1].Reset();
+            target_sc->rtv_heap.Reset();
+            if (SUCCEEDED(target_sc->swapchain->ResizeBuffers(2, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0)) &&
+                rebuild_swapchain_rtvs(*target_sc)) {
+                target_sc->w = width;
+                target_sc->h = height;
+            } else {
+                target_sc = nullptr;
+            }
+        } else if (target_sc && (!target_sc->swapchain || !target_sc->buffers[0])) {
+            target_sc = nullptr;
         }
 
         dx_check(cmd_alloc->Reset(), "cmd_alloc->Reset");
@@ -955,7 +1103,9 @@ struct D3D12Backend::Impl {
         };
 
         barrier(hdr_tex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        barrier(ldr_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (!target_sc) {
+            barrier(ldr_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
 
         D3D12_VIEWPORT vp_d{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         D3D12_RECT sc_d{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
@@ -1064,6 +1214,40 @@ struct D3D12Backend::Impl {
 
         // Tonemap pass
         barrier(hdr_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (target_sc && target_sc->swapchain) {
+            UINT bb_idx = target_sc->swapchain->GetCurrentBackBufferIndex();
+            ID3D12Resource* bb = target_sc->buffers[bb_idx].Get();
+            barrier(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            D3D12_CPU_DESCRIPTOR_HANDLE bb_rtv = target_sc->rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            bb_rtv.ptr += static_cast<SIZE_T>(bb_idx) * rtv_inc;
+            cmd_list->OMSetRenderTargets(1, &bb_rtv, FALSE, nullptr);
+            ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
+            cmd_list->SetDescriptorHeaps(1, heaps);
+            cmd_list->SetGraphicsRootSignature(tonemap_rs.Get());
+            cmd_list->SetPipelineState(tonemap_pso.Get());
+            cmd_list->SetGraphicsRootDescriptorTable(0, srv_heap->GetGPUDescriptorHandleForHeapStart());
+            TonemapParams tp{
+                cfg.hdr_tonemap ? 1.0f : 0.0f,
+                cfg.display.edge_antialiasing ? 1.0f : 0.0f,
+                1.0f / static_cast<float>(std::max(width, 1u)),
+                1.0f / static_cast<float>(std::max(height, 1u)),
+            };
+            cmd_list->SetGraphicsRoot32BitConstants(1, 4, &tp, 0);
+            cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd_list->DrawInstanced(3, 1, 0, 0);
+            barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+            dx_check(cmd_list->Close(), "cmd_list->Close");
+            auto t_prep = std::chrono::steady_clock::now();
+            stats.cpu_prep_ms = std::chrono::duration<float, std::milli>(t_prep - t0).count();
+            ID3D12CommandList* lists[] = {cmd_list.Get()};
+            cmd_queue->ExecuteCommandLists(1, lists);
+            target_sc->swapchain->Present(0, 0);
+            wait_gpu();
+            auto t_end = std::chrono::steady_clock::now();
+            stats.frame_time_ms = std::chrono::duration<float, std::milli>(t_end - t0).count();
+            return stats;
+        }
+
         D3D12_CPU_DESCRIPTOR_HANDLE rtv1{rtv0.ptr + rtv_inc};
         cmd_list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
         ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
@@ -1151,6 +1335,10 @@ struct D3D12Backend::Impl {
     void set_selection_overlay(const std::vector<OverlayVertex>&, const std::vector<OverlayVertex>&) {}
     void sync_scene(Scene&, const FalloffCallback&) {}
     RenderStats render_scene(const Scene&, std::optional<InstanceId>, const RenderGraphConfig&) { return {}; }
+    bool attach_native_surface(int, uint64_t, uint32_t, uint32_t) { return false; }
+    void detach_native_surface(int) {}
+    bool has_native_surface(int) const { return false; }
+    RenderStats render_scene_to_surface(int, const Scene&, std::optional<InstanceId>, const RenderGraphConfig&) { return {}; }
 };
 
 bool D3D12Backend::is_available() { return false; }
@@ -1180,6 +1368,20 @@ RenderStats D3D12Backend::render_scene(const Scene& scene,
 }
 const uint8_t* D3D12Backend::readback_rgba() const {
     return impl_->tight_rgba.data();
+}
+bool D3D12Backend::attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) {
+    return impl_->attach_native_surface(pane_id, native_handle, w, h);
+}
+void D3D12Backend::detach_native_surface(int pane_id) {
+    impl_->detach_native_surface(pane_id);
+}
+bool D3D12Backend::has_native_surface(int pane_id) const {
+    return impl_->has_native_surface(pane_id);
+}
+RenderStats D3D12Backend::render_scene_to_surface(int pane_id, const Scene& scene,
+                                                  std::optional<InstanceId> selected_instance,
+                                                  const RenderGraphConfig& cfg) {
+    return impl_->render_scene_to_surface(pane_id, scene, selected_instance, cfg);
 }
 
 } // namespace matcad

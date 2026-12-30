@@ -244,10 +244,10 @@ GizmoFrame compute_gizmo_frame(
     if (pipe.selection_mode == SelectionMode::Item) {
         std::vector<InstanceId> targets;
         for (InstanceId id : selected_instances) {
-            if (scene.instances.contains(id)) targets.push_back(id);
-        }
-        if (targets.empty() && active_instance && scene.instances.contains(*active_instance)) {
-            targets.push_back(*active_instance);
+            const SceneInstance* inst = scene.instances.get(id);
+            if (inst && scene.is_instance_viewport_visible(*inst)) {
+                targets.push_back(id);
+            }
         }
         if (targets.empty()) return out;
 
@@ -933,6 +933,24 @@ std::optional<PickHit> pick_instance_blas(
 // Unified UndoStack
 // =========================================================================
 
+bool InstanceDeleteDelta::apply(Scene& scene) const {
+    bool any = false;
+    for (const auto& e : entries) {
+        if (scene.instances.erase(e.id)) {
+            any = true;
+        }
+    }
+    return any;
+}
+
+bool InstanceDeleteDelta::undo(Scene& scene) const {
+    if (entries.empty()) return false;
+    for (auto& e : entries) {
+        e.id = scene.instances.restore(e.id, e.instance);
+    }
+    return true;
+}
+
 void UndoStack::push_applied(VertexMoveDelta delta) {
     past_.emplace_back(std::move(delta));
     future_.clear();
@@ -945,6 +963,11 @@ void UndoStack::push_instance_transform(InstanceTransformDelta delta) {
 
 void UndoStack::push_mesh_snapshot(MeshId mesh_id, HalfEdgeMesh before_mesh, HalfEdgeMesh after_mesh) {
     past_.emplace_back(MeshSnapshotDelta{mesh_id, std::move(before_mesh), std::move(after_mesh)});
+    future_.clear();
+}
+
+void UndoStack::push_instance_delete(InstanceDeleteDelta delta) {
+    past_.emplace_back(std::move(delta));
     future_.clear();
 }
 
@@ -1005,6 +1028,8 @@ bool UndoStack::undo_scene(Scene& scene, std::optional<InstanceId> active_instan
         ok = it->undo(scene);
     } else if (auto* snap = std::get_if<MeshSnapshotDelta>(&entry)) {
         ok = snap->undo(scene);
+    } else if (auto* del = std::get_if<InstanceDeleteDelta>(&entry)) {
+        ok = del->undo(scene);
     }
     if (!ok) {
         past_.push_back(std::move(entry));
@@ -1031,6 +1056,8 @@ bool UndoStack::redo_scene(Scene& scene, std::optional<InstanceId> active_instan
         ok = it->apply(scene);
     } else if (auto* snap = std::get_if<MeshSnapshotDelta>(&entry)) {
         ok = snap->apply(scene);
+    } else if (auto* del = std::get_if<InstanceDeleteDelta>(&entry)) {
+        ok = del->apply(scene);
     }
     if (!ok) {
         future_.push_back(std::move(entry));

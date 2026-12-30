@@ -12,6 +12,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, qVersion
 from PySide6.QtGui import QAction, QColor, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextEdit,
     QToolBar,
     QToolButton,
     QTreeWidget,
@@ -360,6 +362,8 @@ class MatCadMainWindow(QMainWindow):
         m_edit = mb.addMenu("&Edit")
         self._add_action(m_edit, "Undo", "Ctrl+Z", self._do_undo)
         self._add_action(m_edit, "Redo", "Ctrl+Shift+Z", self._do_redo)
+        m_edit.addSeparator()
+        self._add_action(m_edit, "Delete Selected Item(s)", "Delete", self._on_delete_pressed)
         m_edit.addSeparator()
         self._add_action(m_edit, "Select Tool (Drop Gizmo)", "Q", lambda: self._set_gizmo_tool("none"))
         self._add_action(m_edit, "Move Gizmo", "W", lambda: self._set_gizmo_tool("move"))
@@ -758,18 +762,18 @@ class MatCadMainWindow(QMainWindow):
         self._h_splitter.setStretchFactor(0, 0)
         self._h_splitter.setStretchFactor(1, 1)
         self._h_splitter.setStretchFactor(2, 0)
-        self._h_splitter.setSizes([194, 1022, 224])
+        self._h_splitter.setSizes([200, 1016, 224])
 
         root_v.addWidget(self._h_splitter, 1)
         self.setCentralWidget(root)
 
     # ------------------------------------------------------------------
-    # Left Dock: Blender-Style 30px Icon Rail + Grouped Toolset Palette + Live Tool Properties
+    # Left Dock: Blender-Style 36px Icon Rail + Grouped Toolset Palette + Live Tool Properties
     # ------------------------------------------------------------------
     def _build_left_modo_tool_dock(self) -> QWidget:
         dock = QFrame()
         dock.setObjectName("PanelSurface")
-        dock.setMinimumWidth(164)
+        dock.setMinimumWidth(170)
         dock.setMaximumWidth(248)
         outer = QVBoxLayout(dock)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -784,10 +788,10 @@ class MatCadMainWindow(QMainWindow):
 
         rail = QFrame(top_box)
         rail.setObjectName("ModoToolRail")
-        rail.setFixedWidth(30)
+        rail.setFixedWidth(36)
         rail_lay = QVBoxLayout(rail)
-        rail_lay.setContentsMargins(2, 3, 2, 3)
-        rail_lay.setSpacing(1)
+        rail_lay.setContentsMargins(2, 4, 2, 4)
+        rail_lay.setSpacing(2)
 
         rail_icon_map = {
             "Basic": "tab_basic",
@@ -813,10 +817,10 @@ class MatCadMainWindow(QMainWindow):
             rbtn.setObjectName("ModoRailTab")
             rbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             icon_name = rail_icon_map.get(tab_name, "tab_basic")
-            rbtn.setIcon(get_icon(icon_name, color="#b4bcc8", active_color="#82c4f8", size=14))
-            rbtn.setIconSize(QSize(14, 14))
+            rbtn.setIcon(get_icon(icon_name, color="#b4bcc8", active_color="#82c4f8", size=18))
+            rbtn.setIconSize(QSize(18, 18))
             rbtn.setToolTip(f"{tab_name} Tools")
-            rbtn.setFixedSize(26, 24)
+            rbtn.setFixedSize(30, 28)
             rbtn.setCheckable(True)
             rbtn.setChecked(idx == 0)
             rbtn.clicked.connect(lambda _=False, i=idx: self._tool_pages.setCurrentIndex(i))
@@ -1169,6 +1173,7 @@ class MatCadMainWindow(QMainWindow):
             pane.canvas.tool_params_updated.connect(self._sync_tool_prop_widgets)
             pane.canvas.tool_commit_requested.connect(self._commit_interactive_tool)
             pane.canvas.tool_cancel_requested.connect(self._cancel_interactive_tool)
+            pane.canvas.delete_requested.connect(self._on_delete_pressed)
             pane.canvas.files_dropped.connect(self._on_files_dropped)
             self._viewport_panes.append(pane)
 
@@ -1422,23 +1427,133 @@ class MatCadMainWindow(QMainWindow):
         lay.setContentsMargins(3, 3, 3, 3)
         lay.setSpacing(3)
 
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(3)
+
+        self._btn_del_item = QToolButton()
+        self._btn_del_item.setObjectName("OutlinerDelBtn")
+        self._btn_del_item.setIcon(get_icon("outliner_minus", color="#c6cfdb", size=12))
+        self._btn_del_item.setIconSize(QSize(12, 12))
+        self._btn_del_item.setToolTip("Delete Selected Item(s) (Delete)")
+        self._btn_del_item.setFixedSize(22, 20)
+        self._btn_del_item.clicked.connect(lambda: self._request_delete_selected_items(from_outliner=True))
+        top_row.addWidget(self._btn_del_item)
+
         self._item_filter = QLineEdit()
-        self._item_filter.setPlaceholderText("Filter Items...")
+        self._item_filter.setPlaceholderText("Filter Scene...")
         self._item_filter.textChanged.connect(self._refresh_item_list)
-        lay.addWidget(self._item_filter)
+        top_row.addWidget(self._item_filter, 1)
+
+        self._btn_add_col = QToolButton()
+        self._btn_add_col.setText("+ Col")
+        self._btn_add_col.setToolTip("Add New Collection")
+        self._btn_add_col.setFixedHeight(20)
+        self._btn_add_col.clicked.connect(self._add_new_collection)
+        top_row.addWidget(self._btn_add_col)
+        lay.addLayout(top_row)
 
         self._item_tree = QTreeWidget()
-        self._item_tree.setHeaderLabels(["Item", "Tris"])
+        self._item_tree.setColumnCount(4)
+        self._item_tree.setHeaderLabels(["Scene Collection", "", "", ""])
         self._item_tree.setAlternatingRowColors(True)
-        self._item_tree.setRootIsDecorated(False)
-        self._item_tree.header().setStretchLastSection(False)
-        self._item_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self._item_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._item_tree.setRootIsDecorated(True)
+        self._item_tree.setIndentation(14)
+        self._item_tree.setIconSize(QSize(14, 14))
+        self._item_tree.setUniformRowHeights(True)
+        hdr = self._item_tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(18)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for ci in (1, 2, 3):
+            hdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
+            self._item_tree.setColumnWidth(ci, 20)
         self._item_tree.itemClicked.connect(self._on_item_clicked)
-        self._item_tree.itemDoubleClicked.connect(lambda *_: self._frame_selected())
-        self._item_tree.itemChanged.connect(self._on_item_changed)
+        self._item_tree.itemDoubleClicked.connect(self._on_outliner_double_clicked)
         lay.addWidget(self._item_tree, 1)
         return w
+
+    def _add_new_collection(self) -> None:
+        cols = self._session.list_collections()
+        name = f"Collection {len(cols) + 1}"
+        self._session.create_collection(name)
+        self._refresh_item_list()
+        self._log(f"Created collection '{name}'")
+
+    def _on_outliner_double_clicked(self, item: QTreeWidgetItem, col: int) -> None:
+        if col != 0:
+            return
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and len(data) == 2 and data[0] == "item":
+            self._frame_selected()
+
+    def _on_delete_pressed(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+            return
+        if fw is self._item_tree or fw is self._item_tree.viewport():
+            self._request_delete_selected_items(from_outliner=True)
+        elif self._current_sel_mode == "item":
+            self._request_delete_selected_items(from_outliner=False)
+        else:
+            self._log(
+                "Item delete works in Item mode (5) or via the Items tree '−' button. Component delete coming next."
+            )
+
+    def _collect_items_to_delete(self, from_outliner: bool) -> list[dict]:
+        items = self._session.list_items()
+        selected = [it for it in items if it.get("selected")]
+        if selected:
+            return selected
+        if from_outliner:
+            by_id = {int(it["id"]): it for it in items}
+            tree_targets: list[dict] = []
+            seen: set[int] = set()
+            for row in self._item_tree.selectedItems():
+                data = row.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(data, tuple) and len(data) == 2 and data[0] == "item":
+                    iid = int(data[1])
+                    if iid not in seen and iid in by_id:
+                        seen.add(iid)
+                        tree_targets.append(by_id[iid])
+            return tree_targets
+        return []
+
+    def _confirm_delete_items(self, target_items: list[dict]) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        if len(target_items) == 1:
+            box.setWindowTitle("Delete Item")
+            box.setText(f"Delete item '{target_items[0]['name']}'?")
+        else:
+            box.setWindowTitle("Delete Items")
+            preview = ", ".join(it["name"] for it in target_items[:5])
+            if len(target_items) > 5:
+                preview += ", ..."
+            box.setText(f"Delete {len(target_items)} selected items ({preview})?")
+        box.setInformativeText("You can restore deleted items with Undo (Ctrl+Z).")
+        btn_delete = box.addButton("Delete", QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_cancel)
+        box.setEscapeButton(btn_cancel)
+        box.exec()
+        return box.clickedButton() == btn_delete
+
+    def _request_delete_selected_items(self, from_outliner: bool = False, confirm: bool = True) -> bool:
+        targets = self._collect_items_to_delete(from_outliner)
+        if not targets:
+            self._log("No item selected to delete.")
+            return False
+        if confirm and not self._confirm_delete_items(targets):
+            self._log("Item deletion canceled.")
+            return False
+        res = self._session.delete_items([int(it["id"]) for it in targets])
+        if res.get("ok"):
+            self.refresh_all()
+            names = ", ".join(res.get("deleted_names", []))
+            self._log(f"Deleted {res.get('deleted_count', 0)} item(s): {names}")
+            return True
+        return False
 
     def _build_shader_tree_tab(self) -> QWidget:
         w = QWidget()
@@ -1687,6 +1802,16 @@ class MatCadMainWindow(QMainWindow):
             "wire_color": hex_to_rgb01(s.wire_color),
             "vertex_color": hex_to_rgb01(s.vertex_color),
             "selection_color": hex_to_rgb01(s.selection_color),
+            "show_selection_box": bool(s.show_selection_box),
+            "selection_box_color": hex_to_rgb01(s.selection_box_color),
+        })
+        self._session.set_global_lighting_settings({
+            "key_intensity": float(s.light_key_intensity),
+            "ambient_strength": float(s.light_ambient_strength),
+            "specular_strength": float(s.light_specular_strength),
+            "ao_strength": float(s.light_ao_strength),
+            "light_azimuth_deg": float(s.light_azimuth_deg),
+            "light_elevation_deg": float(s.light_elevation_deg),
         })
 
     def _apply_settings(self, s: AppSettings, allow_backend_switch: bool = True) -> None:
@@ -1738,6 +1863,7 @@ class MatCadMainWindow(QMainWindow):
         for pane in self._viewport_panes:
             pane.canvas.set_refresh_interval_ms(interval_ms)
             pane.canvas.set_input_sensitivity(s.orbit_sensitivity, s.zoom_sensitivity)
+            pane.canvas.set_native_swapchain_enabled(s.native_swapchain)
 
         if hasattr(self, "_status_grid"):
             grid_txt = "Infinite" if s.grid_infinite else f"Finite {s.grid_extent:g}m"
@@ -2185,6 +2311,7 @@ class MatCadMainWindow(QMainWindow):
             p3.set_view("right", emit=False)
             self._right_top_tabs.setCurrentIndex(0)
 
+        self._session.set_pane_settings(0, {"render_preview_mode": (layout_id == "render")})
         self.request_render_all()
         self._log(f"Workspace layout: {layout_id.capitalize()}")
 
@@ -2335,7 +2462,10 @@ class MatCadMainWindow(QMainWindow):
         self._log(f"Loaded Tool Pipe Preset: {name}")
 
     def _clear_selection(self) -> None:
-        self._session.clear_component_selection()
+        if self._current_sel_mode == "item":
+            self._session.clear_item_selection()
+        else:
+            self._session.clear_component_selection()
         self._update_sel_labels()
         self._refresh_item_list()
         self.request_render_all()
@@ -2360,24 +2490,111 @@ class MatCadMainWindow(QMainWindow):
         self._syncing_ui = True
         self._item_tree.clear()
         filt = self._item_filter.text().strip().lower()
+
+        icon_scene = get_icon("outliner_scene", color="#aeb7c4", size=14)
+        icon_col = get_icon("outliner_collection", color="#b8c1cf", size=14)
+        icon_mesh = get_icon("outliner_mesh", color="#7ec6b8", size=14)
+        icon_cam = get_icon("outliner_camera", color="#9fb3c8", size=14)
+        icon_light = get_icon("outliner_light", color="#c6cfdb", size=14)
+        icon_chk_on = get_icon("outliner_check_on", color="#8fc8ff", size=13)
+        icon_chk_off = get_icon("outliner_check_off", color="#687280", size=13)
+        icon_eye_on = get_icon("outliner_eye_on", color="#c2cbd6", size=13)
+        icon_eye_off = get_icon("outliner_eye_off", color="#5e6773", size=13)
+        icon_ren_on = get_icon("outliner_render_on", color="#c2cbd6", size=13)
+        icon_ren_off = get_icon("outliner_render_off", color="#5e6773", size=13)
+
+        root = QTreeWidgetItem(["Scene Collection", "", "", ""])
+        root.setIcon(0, icon_scene)
+        root.setData(0, Qt.ItemDataRole.UserRole, ("scene", 0))
+        self._item_tree.addTopLevelItem(root)
+
+        collections = self._session.list_collections()
+        if not collections:
+            collections = [{"id": 1, "name": "Collection", "active": True, "visible": True, "render_enabled": True}]
         items = self._session.list_items()
+        lights = self._session.list_lights()
+
+        col_nodes: dict[int, QTreeWidgetItem] = {}
+        first_col_id = int(collections[0]["id"])
+        for col in collections:
+            cid = int(col["id"])
+            c_node = QTreeWidgetItem([col["name"], "", "", ""])
+            c_node.setIcon(0, icon_col)
+            c_node.setIcon(1, icon_chk_on if col.get("active", True) else icon_chk_off)
+            c_node.setIcon(2, icon_eye_on if col.get("visible", True) else icon_eye_off)
+            c_node.setIcon(3, icon_ren_on if col.get("render_enabled", True) else icon_ren_off)
+            c_node.setData(0, Qt.ItemDataRole.UserRole, ("collection", cid))
+            c_node.setToolTip(1, "Include / exclude collection in scene")
+            c_node.setToolTip(2, "Toggle collection viewport visibility")
+            c_node.setToolTip(3, "Toggle collection render visibility")
+            if not col.get("active", True) or not col.get("visible", True):
+                c_node.setForeground(0, QColor("#747e8a"))
+            root.addChild(c_node)
+            c_node.setExpanded(True)
+            col_nodes[cid] = c_node
+
+        # Camera entry under primary collection
+        if not filt or "camera" in filt:
+            cam_node = QTreeWidgetItem(["Camera", "", "", ""])
+            cam_node.setIcon(0, icon_cam)
+            cam_node.setIcon(2, icon_eye_on)
+            cam_node.setIcon(3, icon_ren_on)
+            cam_node.setData(0, Qt.ItemDataRole.UserRole, ("camera", 0))
+            col_nodes[first_col_id].addChild(cam_node)
+
+        # Mesh items grouped by collection_id
         shown = 0
+        faded_bg = QColor(59, 109, 156, 72)
+        faded_fg = QColor("#9eb9d4")
         for item in items:
             if filt and filt not in item["name"].lower():
                 continue
+            cid = int(item.get("collection_id", first_col_id))
+            parent_node = col_nodes.get(cid, col_nodes[first_col_id])
             if shown >= 200:
-                more = QTreeWidgetItem([f"... ({len(items) - shown} more)", ""])
+                more = QTreeWidgetItem([f"... ({len(items) - shown} more)", "", "", ""])
                 more.setFlags(Qt.ItemFlag.NoItemFlags)
-                self._item_tree.addTopLevelItem(more)
+                parent_node.addChild(more)
                 break
-            row = QTreeWidgetItem([item["name"], f"{item['tris']:,}"])
-            row.setData(0, Qt.ItemDataRole.UserRole, int(item["id"]))
-            row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            row.setCheckState(0, Qt.CheckState.Checked if item["visible"] else Qt.CheckState.Unchecked)
-            self._item_tree.addTopLevelItem(row)
-            if item["selected"]:
+            row = QTreeWidgetItem([item["name"], "", "", ""])
+            row.setIcon(0, icon_mesh)
+            row.setIcon(2, icon_eye_on if item.get("visible", True) else icon_eye_off)
+            row.setIcon(3, icon_ren_on if item.get("render_enabled", True) else icon_ren_off)
+            row.setData(0, Qt.ItemDataRole.UserRole, ("item", int(item["id"])))
+            row.setToolTip(0, f"{item['name']}  ({item['tris']:,} tris)")
+            row.setToolTip(2, "Hide / show item in viewport")
+            row.setToolTip(3, "Enable / disable item in renders")
+            if not item.get("effective_visible", item.get("visible", True)):
+                row.setForeground(0, QColor("#747e8a"))
+            parent_node.addChild(row)
+            if item.get("selected"):
                 row.setSelected(True)
+            elif item.get("active"):
+                for ci in range(4):
+                    row.setBackground(ci, faded_bg)
+                row.setForeground(0, faded_fg)
             shown += 1
+
+        # Light entries grouped by collection_id
+        for lgt in lights:
+            if filt and filt not in lgt["name"].lower():
+                continue
+            cid = int(lgt.get("collection_id", first_col_id))
+            parent_node = col_nodes.get(cid, col_nodes[first_col_id])
+            lnode = QTreeWidgetItem([lgt["name"], "", "", ""])
+            lnode.setIcon(0, icon_light)
+            lnode.setIcon(2, icon_eye_on if lgt.get("visible", True) else icon_eye_off)
+            lnode.setIcon(3, icon_ren_on if lgt.get("render_enabled", True) else icon_ren_off)
+            lnode.setData(0, Qt.ItemDataRole.UserRole, ("light", int(lgt["id"])))
+            lnode.setToolTip(2, "Hide / show light in viewport")
+            lnode.setToolTip(3, "Enable / disable light in renders")
+            if not lgt.get("visible", True):
+                lnode.setForeground(0, QColor("#747e8a"))
+            parent_node.addChild(lnode)
+
+        root.setExpanded(True)
+        if hasattr(self, "_btn_del_item"):
+            self._btn_del_item.setEnabled(any(it.get("selected") for it in items))
         self._syncing_ui = False
 
     def _refresh_shader_tree(self) -> None:
@@ -2468,21 +2685,62 @@ class MatCadMainWindow(QMainWindow):
             self._pipe_table.setItem(r, 1, QTableWidgetItem(val))
             self._pipe_table.setRowHeight(r, 20)
 
-    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
-        raw_id = item.data(0, Qt.ItemDataRole.UserRole)
-        if raw_id is not None:
-            self._session.select_item(int(raw_id))
-            self._refresh_properties()
-            self._update_sel_labels()
-            self.request_render_all()
-
-    def _on_item_changed(self, item: QTreeWidgetItem, col: int) -> None:
-        if self._syncing_ui or col != 0:
+    def _on_item_clicked(self, item: QTreeWidgetItem, col: int) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 2:
             return
-        raw_id = item.data(0, Qt.ItemDataRole.UserRole)
-        if raw_id is not None:
-            self._session.set_item_visible(int(raw_id), item.checkState(0) == Qt.CheckState.Checked)
-            self.request_render_all()
+        kind, obj_id = data
+        if kind == "collection":
+            cols = {int(c["id"]): c for c in self._session.list_collections()}
+            c = cols.get(int(obj_id))
+            if not c:
+                return
+            if col == 1:
+                self._session.set_collection_active(int(obj_id), not c.get("active", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            elif col == 2:
+                self._session.set_collection_visible(int(obj_id), not c.get("visible", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            elif col == 3:
+                self._session.set_collection_render_enabled(int(obj_id), not c.get("render_enabled", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            return
+        if kind == "item":
+            items = {int(it["id"]): it for it in self._session.list_items()}
+            it = items.get(int(obj_id))
+            if not it:
+                return
+            if col == 2:
+                self._session.set_item_visible(int(obj_id), not it.get("visible", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            elif col == 3:
+                self._session.set_item_render_enabled(int(obj_id), not it.get("render_enabled", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            elif col == 0:
+                self._session.select_item(int(obj_id))
+                self._refresh_item_list()
+                self._refresh_properties()
+                self._update_sel_labels()
+                self.request_render_all()
+            return
+        if kind == "light":
+            lights = {int(l["id"]): l for l in self._session.list_lights()}
+            lgt = lights.get(int(obj_id))
+            if not lgt:
+                return
+            if col == 2:
+                self._session.set_light_visible(int(obj_id), not lgt.get("visible", True))
+                self._refresh_item_list()
+                self.request_render_all()
+            elif col == 3:
+                self._session.set_light_render_enabled(int(obj_id), not lgt.get("render_enabled", True))
+                self._refresh_item_list()
+                self.request_render_all()
 
     def _refresh_properties(self) -> None:
         self._syncing_ui = True

@@ -442,6 +442,128 @@ def _draw_icon_pixmap(name: str, color: str, accent: str, size: int) -> QPixmap:
         p.drawRect(QRectF(u * 0.16, u * 0.16, u * 0.16, u * 0.13))
         p.drawRect(QRectF(u * 0.68, u * 0.16, u * 0.16, u * 0.13))
 
+    elif name == "outliner_scene":
+        # Tray/box representing Scene Collection root
+        p.setPen(QPen(ac, 1.35))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(u * 0.14, u * 0.24, u * 0.72, u * 0.56), u * 0.08, u * 0.08)
+        p.setPen(QPen(ac, 1.25))
+        p.drawLine(QPointF(u * 0.14, u * 0.44), QPointF(u * 0.86, u * 0.44))
+        p.drawLine(QPointF(u * 0.34, u * 0.60), QPointF(u * 0.66, u * 0.60))
+
+    elif name == "outliner_collection":
+        # Clean archive/collection box icon
+        p.setPen(QPen(ac, 1.3))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 45))
+        path = QPainterPath()
+        path.moveTo(u * 0.14, u * 0.36)
+        path.lineTo(u * 0.24, u * 0.22)
+        path.lineTo(u * 0.76, u * 0.22)
+        path.lineTo(u * 0.86, u * 0.36)
+        path.lineTo(u * 0.86, u * 0.78)
+        path.lineTo(u * 0.14, u * 0.78)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(u * 0.14, u * 0.38), QPointF(u * 0.86, u * 0.38))
+        p.drawLine(QPointF(u * 0.38, u * 0.56), QPointF(u * 0.62, u * 0.56))
+
+    elif name == "outliner_mesh":
+        # Triangle mesh icon with subtle sky-blue/muted green vertex markers
+        tri = QPainterPath()
+        tri.moveTo(u * 0.50, u * 0.16)
+        tri.lineTo(u * 0.84, u * 0.76)
+        tri.lineTo(u * 0.16, u * 0.76)
+        tri.closeSubpath()
+        p.setPen(QPen(ac, 1.35))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 38))
+        p.drawPath(tri)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ac)
+        for vx, vy in ((0.50, 0.16), (0.84, 0.76), (0.16, 0.76)):
+            p.drawEllipse(QPointF(u * vx, u * vy), u * 0.085, u * 0.085)
+
+    elif name == "outliner_camera":
+        # Camera silhouette + lens cone
+        p.setPen(QPen(ac, 1.3))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 42))
+        p.drawRoundedRect(QRectF(u * 0.14, u * 0.32, u * 0.48, u * 0.38), u * 0.06, u * 0.06)
+        cone = QPainterPath()
+        cone.moveTo(u * 0.62, u * 0.44)
+        cone.lineTo(u * 0.86, u * 0.32)
+        cone.lineTo(u * 0.86, u * 0.70)
+        cone.lineTo(u * 0.62, u * 0.58)
+        cone.closeSubpath()
+        p.drawPath(cone)
+        p.setPen(QPen(ac, 1.2))
+        p.drawLine(QPointF(u * 0.24, u * 0.26), QPointF(u * 0.44, u * 0.26))
+
+    elif name == "outliner_light":
+        # Sun/light bulb rays
+        p.setPen(QPen(ac, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 60))
+        p.drawEllipse(QPointF(u * 0.50, u * 0.50), u * 0.18, u * 0.18)
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)):
+            p.drawLine(
+                QPointF(u * (0.50 + dx * 0.27), u * (0.50 + dy * 0.27)),
+                QPointF(u * (0.50 + dx * 0.39), u * (0.50 + dy * 0.39)),
+            )
+
+    elif name == "outliner_eye_on":
+        eye = QPainterPath()
+        eye.moveTo(u * 0.10, u * 0.50)
+        eye.quadTo(u * 0.50, u * 0.16, u * 0.90, u * 0.50)
+        eye.quadTo(u * 0.50, u * 0.84, u * 0.10, u * 0.50)
+        p.setPen(QPen(ac, 1.3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(eye)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ac)
+        p.drawEllipse(QPointF(u * 0.50, u * 0.50), u * 0.13, u * 0.13)
+
+    elif name == "outliner_eye_off":
+        dim = QColor(ac.red(), ac.green(), ac.blue(), 120)
+        eye = QPainterPath()
+        eye.moveTo(u * 0.14, u * 0.52)
+        eye.quadTo(u * 0.50, u * 0.74, u * 0.86, u * 0.52)
+        p.setPen(QPen(dim, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(eye)
+        p.drawLine(QPointF(u * 0.20, u * 0.24), QPointF(u * 0.80, u * 0.78))
+
+    elif name == "outliner_render_on":
+        p.setPen(QPen(ac, 1.25))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 55))
+        p.drawRoundedRect(QRectF(u * 0.14, u * 0.30, u * 0.72, u * 0.46), u * 0.08, u * 0.08)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(u * 0.34, u * 0.20, u * 0.32, u * 0.10))
+        p.drawEllipse(QPointF(u * 0.50, u * 0.53), u * 0.14, u * 0.14)
+
+    elif name == "outliner_render_off":
+        dim = QColor(ac.red(), ac.green(), ac.blue(), 115)
+        p.setPen(QPen(dim, 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(u * 0.14, u * 0.30, u * 0.72, u * 0.46), u * 0.08, u * 0.08)
+        p.drawEllipse(QPointF(u * 0.50, u * 0.53), u * 0.12, u * 0.12)
+        p.drawLine(QPointF(u * 0.18, u * 0.24), QPointF(u * 0.82, u * 0.80))
+
+    elif name == "outliner_check_on":
+        p.setPen(QPen(ac, 1.3))
+        p.setBrush(QColor(ac.red(), ac.green(), ac.blue(), 48))
+        p.drawRoundedRect(QRectF(u * 0.18, u * 0.18, u * 0.64, u * 0.64), u * 0.10, u * 0.10)
+        p.setPen(QPen(ac, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(u * 0.32, u * 0.52), QPointF(u * 0.45, u * 0.66))
+        p.drawLine(QPointF(u * 0.45, u * 0.66), QPointF(u * 0.70, u * 0.34))
+
+    elif name == "outliner_check_off":
+        dim = QColor(ac.red(), ac.green(), ac.blue(), 125)
+        p.setPen(QPen(dim, 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(u * 0.18, u * 0.18, u * 0.64, u * 0.64), u * 0.10, u * 0.10)
+
+    elif name == "outliner_minus":
+        p.setPen(QPen(ac, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(u * 0.22, u * 0.50), QPointF(u * 0.78, u * 0.50))
+
     p.end()
     return pix
 

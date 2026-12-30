@@ -32,6 +32,14 @@ public:
         std::optional<InstanceId> selected_instance,
         const RenderGraphConfig& cfg) override;
     const uint8_t* readback_rgba() const override;
+    bool attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) override;
+    void detach_native_surface(int pane_id) override;
+    bool has_native_surface(int pane_id) const override;
+    RenderStats render_scene_to_surface(
+        int pane_id,
+        const Scene& scene,
+        std::optional<InstanceId> selected_instance,
+        const RenderGraphConfig& cfg) override;
 
 private:
     struct Impl;

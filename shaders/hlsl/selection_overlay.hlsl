@@ -17,7 +17,7 @@ struct PSInput {
 
 PSInput VSMain(VSInput input) {
     float4 clip = mul(view_proj, float4(input.position, 1.0));
-    clip.z -= 0.0005 * clip.w;
+    clip.z -= 0.000018 * clip.w;
     PSInput o;
     o.clip_pos = clip;
     o.color = input.color;

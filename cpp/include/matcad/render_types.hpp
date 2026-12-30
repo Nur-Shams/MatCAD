@@ -31,6 +31,8 @@ struct alignas(16) FrameUniforms {
     std::array<float, 4> wire_sel_color{0.10f, 0.12f, 0.16f, 1.0f};
     // Selection highlight color RGB + item-mode rim factor
     std::array<float, 4> selection_color{0.36f, 0.72f, 1.0f, 1.0f};
+    // Lighting parameters: (ambient_strength, specular_strength, ao_strength, reserved)
+    std::array<float, 4> lighting_params{0.45f, 0.35f, 0.20f, 1.0f};
 };
 
 struct alignas(16) MaterialUniforms {
@@ -55,6 +57,18 @@ struct ViewportDisplaySettings {
     std::array<float, 3> wire_color{0.10f, 0.12f, 0.16f};
     std::array<float, 3> vertex_color{0.36f, 0.41f, 0.47f};
     std::array<float, 3> selection_color{0.36f, 0.72f, 1.00f};
+    bool show_selection_box = true;
+    std::array<float, 3> selection_box_color{0.36f, 0.72f, 1.00f};
+};
+
+struct ViewportLightingSettings {
+    float key_intensity = 1.85f;
+    float ambient_strength = 0.45f;
+    float specular_strength = 0.35f;
+    float ao_strength = 0.20f;
+    float light_azimuth_deg = 42.0f;
+    float light_elevation_deg = 52.0f;
+    std::array<float, 3> key_color{1.0f, 0.99f, 0.97f};
 };
 
 struct GpuVertex {
@@ -117,6 +131,8 @@ struct RenderGraphConfig {
     float exposure = 1.0f;
     GridSettings grid{};
     ViewportDisplaySettings display{};
+    ViewportLightingSettings lighting{};
+    bool render_preview_mode = false;
     std::vector<InstanceId> selected_instances;
     bool item_mode_active = true;
     // Linear HDR viewport background clear color (driven by Viewport Theme in Preferences)

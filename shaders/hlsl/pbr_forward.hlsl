@@ -10,6 +10,7 @@ cbuffer FrameUniforms : register(b0) {
     float4 shading_color_override;
     float4 wire_sel_color;
     float4 selection_color;
+    float4 lighting_params; // x=ambient, y=specular, z=ao, w=reserved
 };
 
 cbuffer MaterialUniforms : register(b1) {
@@ -93,6 +94,11 @@ float4 PSMain(PSInput input) : SV_TARGET {
     float n_dot_v = max(dot(n, v), 0.0);
     float n_dot_h = max(dot(n, h), 0.0);
     float mode = key_light_color_mode.w;
+    float amb_s = clamp(lighting_params.x, 0.0, 2.5);
+    float spec_s = clamp(lighting_params.y, 0.0, 2.5);
+    float ao_s = clamp(lighting_params.z, 0.0, 2.5);
+    float key_s = clamp(key_light_dir_intensity.w / 1.85, 0.0, 4.0);
+    float edge_ao = saturate(length(fwidth(n)) * 0.35);
 
     float3 color = float3(0.0, 0.0, 0.0);
 
@@ -107,25 +113,28 @@ float4 PSMain(PSInput input) : SV_TARGET {
         float3 fill_v = normalize(float3(0.65, 0.18, 0.74));
         float d_key = max(dot(nv, key_v), 0.0);
         float d_fill = max(dot(nv, fill_v), 0.0);
-        float hemi = lerp(0.32, 0.50, nv.y * 0.5 + 0.5);
-        float spec = pow(max(dot(nv, normalize(key_v + float3(0.0, 0.0, 1.0))), 0.0), 22.0) * 0.028;
+        float amb_gain = 0.45 + 1.15 * amb_s;
+        float hemi = lerp(0.26, 0.46, nv.y * 0.5 + 0.5) * amb_gain;
+        float spec = pow(max(dot(nv, normalize(key_v + float3(0.0, 0.0, 1.0))), 0.0), 22.0) * 0.045 * spec_s;
 
         float3 base_solid = (shading_color_override.w > 0.5)
             ? pow(saturate(shading_color_override.rgb), float3(2.2, 2.2, 2.2)) * 0.55
             : float3(0.180, 0.183, 0.188);
-        float3 lit = float3(hemi, hemi, hemi) + float3(0.56, 0.56, 0.55) * d_key + float3(0.28, 0.29, 0.31) * d_fill;
+        float3 lit = float3(hemi, hemi, hemi) + float3(0.56, 0.56, 0.55) * d_key * key_s + float3(0.22, 0.23, 0.25) * d_fill * amb_gain;
         float sil = pow(saturate(1.0 - n_dot_v), 4.0);
-        float edge_ao = saturate(length(fwidth(n)) * 0.35);
-        color = base_solid * lit * (1.0 - 0.14 * sil - 0.10 * edge_ao) + float3(spec, spec, spec);
+        float ao_factor = 1.0 - clamp((0.55 * sil + 0.55 * edge_ao) * ao_s, 0.0, 0.85);
+        color = base_solid * lit * ao_factor + float3(spec, spec, spec);
     } else if (mode > 0.5 && mode < 1.5) {
         float3 fill_dir = normalize(float3(0.6, 0.35, -0.7));
-        float wrap_key = saturate((dot(n, l) + 0.35) / 1.35);
-        float wrap_fill = max(dot(n, fill_dir), 0.0) * 0.28;
-        float rim = pow(1.0 - n_dot_v, 3.0) * 0.22;
-        float spec = pow(n_dot_h, 36.0) * 0.14;
+        float amb_gain = 0.35 + 1.35 * amb_s;
+        float wrap_key = saturate((dot(n, l) + 0.35) / 1.35) * key_s;
+        float wrap_fill = max(dot(n, fill_dir), 0.0) * 0.24 * amb_gain;
+        float rim = pow(1.0 - n_dot_v, 3.0) * 0.18 * (0.35 + 0.9 * amb_s);
+        float spec = pow(n_dot_h, 36.0) * 0.22 * spec_s;
         float3 clay = shading_color_override.rgb;
-        float3 hemi = lerp(float3(0.07, 0.08, 0.10), float3(0.24, 0.25, 0.28), n.y * 0.5 + 0.5);
-        color = clay * (hemi + float3(1.05, 1.01, 0.96) * wrap_key + float3(0.70, 0.80, 0.98) * wrap_fill)
+        float3 hemi = lerp(float3(0.06, 0.07, 0.09), float3(0.22, 0.23, 0.26), n.y * 0.5 + 0.5) * amb_gain;
+        float ao_factor = 1.0 - clamp((0.35 * pow(1.0 - n_dot_v, 3.0) + 0.65 * edge_ao) * ao_s, 0.0, 0.78);
+        color = clay * (hemi + float3(1.02, 0.98, 0.94) * wrap_key + float3(0.70, 0.80, 0.98) * wrap_fill) * ao_factor
             + (spec + rim);
     } else {
         float3 albedo = base_color.rgb;
@@ -140,21 +149,22 @@ float4 PSMain(PSInput input) : SV_TARGET {
         float g = geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
         float3 f = fresnel_schlick(max(dot(h, v), 0.0), f0);
 
-        float3 spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+        float3 spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4) * (spec_s * 1.45);
         float3 k_d = (1.0 - f) * (1.0 - metallic);
         float3 radiance = key_light_color_mode.xyz * key_light_dir_intensity.w;
 
         float3 rim_dir = normalize(float3(0.75, 0.45, -0.55));
         float rim_l = max(dot(n, rim_dir), 0.0);
-        float3 sky_col = lerp(float3(0.06, 0.07, 0.09), float3(0.34, 0.40, 0.50), n.y * 0.5 + 0.5);
+        float3 sky_col = lerp(float3(0.05, 0.06, 0.08), float3(0.32, 0.38, 0.48), n.y * 0.5 + 0.5);
         float3 refl_dir = reflect(-v, n);
-        float3 refl_env = lerp(float3(0.05, 0.06, 0.08), float3(0.55, 0.62, 0.72), saturate(refl_dir.y * 0.5 + 0.5));
-        float3 env_spec = refl_env * fresnel_schlick(n_dot_v, f0) * (1.0 - roughness * 0.75);
+        float3 refl_env = lerp(float3(0.05, 0.06, 0.08), float3(0.52, 0.58, 0.68), saturate(refl_dir.y * 0.5 + 0.5));
+        float3 env_spec = refl_env * fresnel_schlick(n_dot_v, f0) * (1.0 - roughness * 0.75) * (spec_s * 1.45);
+        float ao_factor = 1.0 - clamp((0.35 * pow(1.0 - n_dot_v, 3.0) + 0.65 * edge_ao) * ao_s, 0.0, 0.75);
 
         color = (k_d * albedo / PI + spec) * radiance * n_dot_l
-            + albedo * (1.0 - metallic) * sky_col * 0.65
-            + env_spec * 0.85
-            + float3(0.22, 0.28, 0.36) * rim_l * (0.25 + 0.35 * metallic)
+            + albedo * (1.0 - metallic) * sky_col * (amb_s * 1.15) * ao_factor
+            + env_spec
+            + float3(0.20, 0.25, 0.32) * rim_l * (0.20 + 0.30 * metallic) * (amb_s * 1.15)
             + emissive.rgb;
     }
 

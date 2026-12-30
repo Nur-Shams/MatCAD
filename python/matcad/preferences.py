@@ -106,6 +106,16 @@ class AppSettings:
     wire_color: str = "#1a1f29"
     vertex_color: str = "#5c6878"
     selection_color: str = "#5cb8ff"
+    show_selection_box: bool = True
+    selection_box_color: str = "#5cb8ff"
+
+    # Global Viewport Lighting Balance (overridable per viewport)
+    light_key_intensity: float = 1.85
+    light_ambient_strength: float = 0.45
+    light_specular_strength: float = 0.35
+    light_ao_strength: float = 0.20
+    light_azimuth_deg: float = 42.0
+    light_elevation_deg: float = 52.0
 
     # Grid & Workplane
     show_grid: bool = True
@@ -123,6 +133,7 @@ class AppSettings:
     viewport_bg_theme: str = "modo_slate"
 
     # Performance & Input
+    native_swapchain: bool = True  # Direct Win32 HWND VkSurfaceKHR / IDXGISwapChain3 when available
     high_refresh: bool = True  # 8ms (120Hz capable) vs 16ms (60Hz)
     orbit_sensitivity: float = 1.0
     zoom_sensitivity: float = 1.0
@@ -177,6 +188,14 @@ class AppSettings:
             wire_color=_str("display/wire_color", defaults.wire_color),
             vertex_color=vert_col,
             selection_color=sel_col,
+            show_selection_box=_bool("display/show_selection_box", defaults.show_selection_box),
+            selection_box_color=_str("display/selection_box_color", defaults.selection_box_color),
+            light_key_intensity=_float("lighting/key_intensity", defaults.light_key_intensity),
+            light_ambient_strength=_float("lighting/ambient_strength", defaults.light_ambient_strength),
+            light_specular_strength=_float("lighting/specular_strength", defaults.light_specular_strength),
+            light_ao_strength=_float("lighting/ao_strength", defaults.light_ao_strength),
+            light_azimuth_deg=_float("lighting/azimuth_deg", defaults.light_azimuth_deg),
+            light_elevation_deg=_float("lighting/elevation_deg", defaults.light_elevation_deg),
             show_grid=_bool("grid/show", defaults.show_grid),
             grid_infinite=_bool("grid/infinite", defaults.grid_infinite),
             grid_extent=_float("grid/extent", defaults.grid_extent),
@@ -188,6 +207,7 @@ class AppSettings:
             grid_show_axes=_bool("grid/show_axes", defaults.grid_show_axes),
             ui_theme=ui_theme,
             viewport_bg_theme=vp_bg,
+            native_swapchain=_bool("perf/native_swapchain", defaults.native_swapchain),
             high_refresh=_bool("perf/high_refresh", defaults.high_refresh),
             orbit_sensitivity=_float("input/orbit_sensitivity", defaults.orbit_sensitivity),
             zoom_sensitivity=_float("input/zoom_sensitivity", defaults.zoom_sensitivity),
@@ -209,6 +229,14 @@ class AppSettings:
         qs.setValue("display/wire_color", self.wire_color)
         qs.setValue("display/vertex_color", self.vertex_color)
         qs.setValue("display/selection_color", self.selection_color)
+        qs.setValue("display/show_selection_box", self.show_selection_box)
+        qs.setValue("display/selection_box_color", self.selection_box_color)
+        qs.setValue("lighting/key_intensity", self.light_key_intensity)
+        qs.setValue("lighting/ambient_strength", self.light_ambient_strength)
+        qs.setValue("lighting/specular_strength", self.light_specular_strength)
+        qs.setValue("lighting/ao_strength", self.light_ao_strength)
+        qs.setValue("lighting/azimuth_deg", self.light_azimuth_deg)
+        qs.setValue("lighting/elevation_deg", self.light_elevation_deg)
         qs.setValue("grid/show", self.show_grid)
         qs.setValue("grid/infinite", self.grid_infinite)
         qs.setValue("grid/extent", self.grid_extent)
@@ -220,6 +248,7 @@ class AppSettings:
         qs.setValue("grid/show_axes", self.grid_show_axes)
         qs.setValue("ui/theme", self.ui_theme)
         qs.setValue("ui/viewport_bg_theme", self.viewport_bg_theme)
+        qs.setValue("perf/native_swapchain", self.native_swapchain)
         qs.setValue("perf/high_refresh", self.high_refresh)
         qs.setValue("input/orbit_sensitivity", self.orbit_sensitivity)
         qs.setValue("input/zoom_sensitivity", self.zoom_sensitivity)
@@ -583,11 +612,14 @@ class PreferencesDialog(QDialog):
         self._chk_high_refresh = QCheckBox("High-Refresh Render Pacing (120Hz / 8ms when dirty, 0% CPU when idle)")
         f_perf.addRow("", self._chk_high_refresh)
 
+        self._chk_native_swap = QCheckBox("Direct Native HWND Swapchain on Windows (zero-readback VkSurfaceKHR / DXGI)")
+        f_perf.addRow("", self._chk_native_swap)
+
         eng_note = QLabel(
             "• GPU Geometry: DEVICE_LOCAL (Vulkan) / DEFAULT (DirectX 12) VRAM with Staging DMA\n"
             "• Incremental Mesh Edits: 256-vertex dirty chunks with zero mid-frame GPU stalls\n"
-            "• Triangulation & Ray Picking: O(1) flat-vector maps + Multi-threaded Parallel LinearBVH\n"
-            "• Framebuffer Bridge: Zero-copy pybind11 memoryview + shared-VRAM Multi-Viewport"
+            "• Triangulation & Ray Picking: Persistent C++20 ThreadPool (BVH, Sub-D, Deformers, Culling)\n"
+            "• Presentation: Direct Win32 Swapchain on Windows + zero-copy QImage fallback"
         )
         eng_note.setObjectName("HintLabel")
         f_perf.addRow("Active Optimizations:", eng_note)
@@ -648,6 +680,11 @@ class PreferencesDialog(QDialog):
         self._chk_aa.toggled.connect(self._sync_aa_from_gpu)
         self._chk_aa_vp.toggled.connect(self._sync_aa_from_vp)
         f_comp.addRow("", self._chk_aa_vp)
+
+        self._chk_sel_box = QCheckBox("Show Item Selection Box (3D Corner Brackets)")
+        f_comp.addRow("", self._chk_sel_box)
+        self._col_sel_box = ColorSwatchButton("#5cb8ff", "Selection Box Color")
+        f_comp.addRow("Selection Box Color:", self._col_sel_box)
         lay.addWidget(g_comp)
 
         g_col = QGroupBox("Viewport Shading && Highlight Colors")
@@ -670,16 +707,34 @@ class PreferencesDialog(QDialog):
         f_col.addRow("Selection Highlight Color:", self._col_sel)
         lay.addWidget(g_col)
 
-        hint = QLabel(
-            "These settings act as global defaults across all viewports. You can override any group "
-            "per viewport using the gear icon at the top-right corner of each viewport header bar."
-        )
-        hint.setWordWrap(True)
-        hint.setObjectName("HintLabel")
-        lay.addWidget(hint)
+        g_lit = QGroupBox("Global Viewport Lighting Balance")
+        f_lit = QFormLayout(g_lit)
+        f_lit.setSpacing(5)
+        self._spin_l_key = QDoubleSpinBox(); self._spin_l_key.setRange(0.0, 6.0); self._spin_l_key.setSingleStep(0.1)
+        self._spin_l_amb = QDoubleSpinBox(); self._spin_l_amb.setRange(0.0, 2.0); self._spin_l_amb.setSingleStep(0.05)
+        self._spin_l_spec = QDoubleSpinBox(); self._spin_l_spec.setRange(0.0, 2.0); self._spin_l_spec.setSingleStep(0.05)
+        self._spin_l_ao = QDoubleSpinBox(); self._spin_l_ao.setRange(0.0, 2.0); self._spin_l_ao.setSingleStep(0.05)
+        self._spin_l_az = QDoubleSpinBox(); self._spin_l_az.setRange(-180.0, 180.0); self._spin_l_az.setSingleStep(5.0); self._spin_l_az.setSuffix("°")
+        self._spin_l_el = QDoubleSpinBox(); self._spin_l_el.setRange(5.0, 89.0); self._spin_l_el.setSingleStep(2.0); self._spin_l_el.setSuffix("°")
+        f_lit.addRow("Key Light Intensity:", self._spin_l_key)
+        f_lit.addRow("Ambient / Fill:", self._spin_l_amb)
+        f_lit.addRow("Specular / Shine:", self._spin_l_spec)
+        f_lit.addRow("AO / Cavity Darken:", self._spin_l_ao)
+        f_lit.addRow("Light Azimuth / Elev:", self._wrap_pair(self._spin_l_az, self._spin_l_el))
+        lay.addWidget(g_lit)
 
         lay.addStretch()
         return w
+
+    @staticmethod
+    def _wrap_pair(a: QWidget, b: QWidget) -> QWidget:
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        h.addWidget(a, 1)
+        h.addWidget(b, 1)
+        return row
 
     def _sync_aa_from_gpu(self, checked: bool) -> None:
         self._chk_aa_vp.blockSignals(True)
@@ -710,11 +765,19 @@ class PreferencesDialog(QDialog):
 
         self._spin_vert_size.setValue(s.vertex_point_size)
         self._spin_edge_thick.setValue(s.edge_thickness)
+        self._chk_sel_box.setChecked(s.show_selection_box)
+        self._col_sel_box.set_color_hex(s.selection_box_color)
         self._chk_shade_ovr.setChecked(s.override_shading_color)
         self._col_shade.set_color_hex(s.shading_color)
         self._col_wire.set_color_hex(s.wire_color)
         self._col_vert.set_color_hex(s.vertex_color)
         self._col_sel.set_color_hex(s.selection_color)
+        self._spin_l_key.setValue(s.light_key_intensity)
+        self._spin_l_amb.setValue(s.light_ambient_strength)
+        self._spin_l_spec.setValue(s.light_specular_strength)
+        self._spin_l_ao.setValue(s.light_ao_strength)
+        self._spin_l_az.setValue(s.light_azimuth_deg)
+        self._spin_l_el.setValue(s.light_elevation_deg)
 
         self._chk_grid_show.setChecked(s.show_grid)
         self._rad_infinite.setChecked(s.grid_infinite)
@@ -734,6 +797,7 @@ class PreferencesDialog(QDialog):
         self._vp_bg_combo.setCurrentIndex(max(vp_idx, 0))
         self._update_vp_swatch()
 
+        self._chk_native_swap.setChecked(s.native_swapchain)
         self._chk_high_refresh.setChecked(s.high_refresh)
         self._spin_orbit.setValue(s.orbit_sensitivity)
         self._spin_zoom.setValue(s.zoom_sensitivity)
@@ -755,6 +819,14 @@ class PreferencesDialog(QDialog):
             wire_color=self._col_wire.color_hex(),
             vertex_color=self._col_vert.color_hex(),
             selection_color=self._col_sel.color_hex(),
+            show_selection_box=self._chk_sel_box.isChecked(),
+            selection_box_color=self._col_sel_box.color_hex(),
+            light_key_intensity=float(self._spin_l_key.value()),
+            light_ambient_strength=float(self._spin_l_amb.value()),
+            light_specular_strength=float(self._spin_l_spec.value()),
+            light_ao_strength=float(self._spin_l_ao.value()),
+            light_azimuth_deg=float(self._spin_l_az.value()),
+            light_elevation_deg=float(self._spin_l_el.value()),
             show_grid=self._chk_grid_show.isChecked(),
             grid_infinite=self._rad_infinite.isChecked(),
             grid_extent=float(self._spin_extent.value()),
@@ -766,6 +838,7 @@ class PreferencesDialog(QDialog):
             grid_show_axes=self._chk_axes.isChecked(),
             ui_theme=str(self._ui_theme_combo.currentData() or "modo_charcoal"),
             viewport_bg_theme=str(self._vp_bg_combo.currentData() or "modo_slate"),
+            native_swapchain=self._chk_native_swap.isChecked(),
             high_refresh=self._chk_high_refresh.isChecked(),
             orbit_sensitivity=float(self._spin_orbit.value()),
             zoom_sensitivity=float(self._spin_zoom.value()),

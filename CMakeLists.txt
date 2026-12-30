@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MatCAD VERSION 0.3.1 LANGUAGES CXX)
+project(MatCAD VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,11 +69,13 @@ file(COPY "${CMAKE_SOURCE_DIR}/shaders/hlsl" DESTINATION "${CMAKE_BINARY_DIR}/sh
 # Core C++20 Library (Math, Mesh, BVH, Scene, Ops, I/O, Vulkan + DirectX 12 RHI)
 add_library(matcad_core STATIC
     cpp/src/math.cpp
+    cpp/src/thread_pool.cpp
     cpp/src/mesh.cpp
     cpp/src/bvh.cpp
     cpp/src/scene.cpp
     cpp/src/ops.cpp
     cpp/src/modeling.cpp
+    cpp/src/gpu_overlay.cpp
     cpp/src/io_obj.cpp
     cpp/src/io_stl.cpp
     cpp/src/io_gltf.cpp
@@ -91,6 +93,7 @@ target_compile_definitions(matcad_core PUBLIC
 target_link_libraries(matcad_core PUBLIC Vulkan::Vulkan Threads::Threads)
 
 if(WIN32)
+    target_compile_definitions(matcad_core PRIVATE VK_USE_PLATFORM_WIN32_KHR)
     target_link_libraries(matcad_core PUBLIC d3d12 dxgi d3dcompiler)
 endif()
 

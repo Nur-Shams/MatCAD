@@ -1,8 +1,8 @@
 #include "matcad/bvh.hpp"
+#include "matcad/thread_pool.hpp"
 
 #include <algorithm>
 #include <array>
-#include <thread>
 #include <utility>
 
 namespace matcad {
@@ -20,8 +20,8 @@ LinearBvh LinearBvh::build(std::vector<BvhTriangle> triangles) {
     bvh.nodes_.reserve(bvh.triangles_.size() * 2);
     bvh.nodes_.push_back(BvhNode{Aabb::empty(), 0, static_cast<uint32_t>(bvh.triangles_.size())});
 
-    // For large meshes, partition the root and build left/right subtrees concurrently on two threads.
-    if (bvh.triangles_.size() >= kParallelTriThreshold && std::thread::hardware_concurrency() >= 2) {
+    // For large meshes, partition the root and build left/right subtrees concurrently on the thread pool.
+    if (bvh.triangles_.size() >= kParallelTriThreshold && ThreadPool::global().worker_count() >= 2) {
         Aabb bounds = Aabb::empty();
         Aabb centroid_bounds = Aabb::empty();
         for (const auto& tri : bvh.triangles_) {
@@ -44,9 +44,12 @@ LinearBvh LinearBvh::build(std::vector<BvhTriangle> triangles) {
             std::vector<BvhTriangle> right_tris(bvh.triangles_.begin() + mid, bvh.triangles_.end());
             LinearBvh left_bvh, right_bvh;
 
-            std::thread worker([&]() { right_bvh = LinearBvh::build(std::move(right_tris)); });
-            left_bvh = LinearBvh::build(std::move(left_tris));
-            worker.join();
+            ThreadPool::global().parallel_for(2, 1, [&](size_t begin, size_t end) {
+                for (size_t side = begin; side < end; ++side) {
+                    if (side == 0) left_bvh = LinearBvh::build(std::move(left_tris));
+                    else right_bvh = LinearBvh::build(std::move(right_tris));
+                }
+            });
 
             // Merge subtrees into flat contiguous arrays
             bvh.triangles_.clear();
@@ -92,11 +95,8 @@ LinearBvh LinearBvh::from_indexed(const std::vector<std::array<float, 3>>& posit
     size_t tri_count = indices.size() / 3;
     std::vector<BvhTriangle> tris(tri_count);
     size_t pos_n = positions.size();
-    unsigned int threads = (tri_count >= kParallelTriThreshold)
-                               ? std::min(std::max(std::thread::hardware_concurrency(), 1u), 8u)
-                               : 1u;
 
-    auto fill_range = [&](size_t s, size_t e) {
+    ThreadPool::global().parallel_for(tri_count, kParallelTriThreshold, [&](size_t s, size_t e) {
         for (size_t ti = s; ti < e; ++ti) {
             uint32_t i0 = indices[ti * 3 + 0];
             uint32_t i1 = indices[ti * 3 + 1];
@@ -110,21 +110,7 @@ LinearBvh LinearBvh::from_indexed(const std::vector<std::array<float, 3>>& posit
                 };
             }
         }
-    };
-
-    if (threads <= 1) {
-        fill_range(0, tri_count);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(threads);
-        size_t chunk = (tri_count + threads - 1) / threads;
-        for (unsigned int t = 0; t < threads; ++t) {
-            size_t s = t * chunk;
-            size_t e = std::min(s + chunk, tri_count);
-            if (s < e) workers.emplace_back(fill_range, s, e);
-        }
-        for (auto& w : workers) w.join();
-    }
+    });
     return build(std::move(tris));
 }
 

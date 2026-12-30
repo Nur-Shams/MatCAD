@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matcad"
-version = "0.3.1"
+version = "0.4.0"
 description = "High-performance 3D direct-modeling DCC built with Qt 6.10.3 (PySide6), C++20 core, and Vulkan / DirectX 12 real-time viewport"
 readme = "README.md"
 license = { text = "Apache-2.0" }

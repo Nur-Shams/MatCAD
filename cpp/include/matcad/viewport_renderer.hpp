@@ -50,6 +50,18 @@ public:
     }
 
     const uint8_t* readback_rgba() const { return backend_->readback_rgba(); }
+    bool attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) {
+        return backend_->attach_native_surface(pane_id, native_handle, w, h);
+    }
+    void detach_native_surface(int pane_id) { backend_->detach_native_surface(pane_id); }
+    bool has_native_surface(int pane_id) const { return backend_->has_native_surface(pane_id); }
+    RenderStats render_scene_to_surface(
+        int pane_id,
+        const Scene& scene,
+        std::optional<InstanceId> selected_instance,
+        const RenderGraphConfig& cfg) {
+        return backend_->render_scene_to_surface(pane_id, scene, selected_instance, cfg);
+    }
     void save_ppm(const std::filesystem::path& path) const;
 
 private:

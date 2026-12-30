@@ -32,12 +32,22 @@ struct PbrMaterial {
     float clearcoat = 0.0f;
 };
 
+struct SceneCollection {
+    uint32_t id = 1;
+    std::string name = "Collection";
+    bool active = true;
+    bool visible = true;
+    bool render_enabled = true;
+};
+
 struct SceneInstance {
     std::string name;
     MeshId mesh{};
     MaterialId material{};
     Transform transform = Transform::identity();
     bool visible = true;
+    uint32_t collection_id = 1;
+    bool render_enabled = true;
 };
 
 enum class LightKind {
@@ -50,10 +60,13 @@ struct SceneLight {
     std::string name;
     LightKind kind = LightKind::Directional;
     Transform transform = Transform::identity();
-    std::array<float, 3> color = {1.0f, 0.98f, 0.94f};
-    float intensity = 3.2f;
+    std::array<float, 3> color = {1.0f, 0.99f, 0.97f};
+    float intensity = 1.85f;
     float spot_outer_angle = 0.6f;
     bool cast_shadows = true;
+    uint32_t collection_id = 1;
+    bool visible = true;
+    bool render_enabled = true;
 };
 
 enum class CameraViewType : uint32_t {
@@ -118,6 +131,9 @@ public:
     SlotMap<MaterialTag, PbrMaterial> materials;
     SlotMap<InstanceTag, SceneInstance> instances;
     SlotMap<LightTag, SceneLight> lights;
+    std::vector<SceneCollection> collections{SceneCollection{1, "Collection", true, true, true}};
+    uint32_t next_collection_id = 2;
+    uint32_t active_collection_id = 1;
     OrbitCamera camera;
     Plane workplane = Plane::world_xz();
     std::vector<std::pair<std::string, Plane>> saved_workplanes;
@@ -130,6 +146,13 @@ public:
     static Scene with_studio_showcase();
     static Scene with_instanced_grid(size_t rows, size_t cols,
                                      size_t major_segments, size_t minor_segments);
+
+    SceneCollection* find_collection(uint32_t id);
+    const SceneCollection* find_collection(uint32_t id) const;
+    uint32_t add_collection(const std::string& name);
+    bool is_instance_viewport_visible(const SceneInstance& inst) const;
+    bool is_instance_render_visible(const SceneInstance& inst) const;
+    bool is_light_viewport_visible(const SceneLight& light) const;
 
     InstanceId add_imported_mesh(const std::string& name, HalfEdgeMesh mesh);
     InstanceId add_primitive(const std::string& name, HalfEdgeMesh mesh,

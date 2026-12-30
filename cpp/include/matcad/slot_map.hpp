@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,6 +68,22 @@ public:
         free_list_.push_back(key.index);
         --size_;
         return true;
+    }
+
+    Key restore(Key key, T value) {
+        if (key.generation != 0 && key.index < slots_.size() && !slots_[key.index].alive) {
+            auto& s = slots_[key.index];
+            s.value = std::move(value);
+            s.generation = key.generation;
+            s.alive = true;
+            if (auto it = std::find(free_list_.begin(), free_list_.end(), key.index);
+                it != free_list_.end()) {
+                free_list_.erase(it);
+            }
+            ++size_;
+            return key;
+        }
+        return insert(std::move(value));
     }
 
     bool contains(Key key) const noexcept {

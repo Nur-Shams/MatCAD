@@ -418,12 +418,12 @@ QPushButton#ToolCancelBtn:hover {{
     color: #ffffff;
 }}
 
-/* === Far-Left Blender-Style Vertical Tool Icon Strip (30px) === */
+/* === Far-Left Blender-Style Vertical Tool Icon Strip (36px) === */
 QFrame#ModoToolRail {{
     background-color: {p['rail_bg']};
     border-right: 1px solid {p['border_dark']};
-    min-width: 30px;
-    max-width: 30px;
+    min-width: 36px;
+    max-width: 36px;
 }}
 QToolButton#ModoRailTab {{
     background-color: transparent;
@@ -432,10 +432,10 @@ QToolButton#ModoRailTab {{
     border-left: 2px solid transparent;
     border-radius: 3px;
     padding: 0px;
-    min-width: 26px;
-    max-width: 30px;
-    min-height: 24px;
-    max-height: 26px;
+    min-width: 30px;
+    max-width: 32px;
+    min-height: 28px;
+    max-height: 30px;
 }}
 QToolButton#ModoRailTab:hover {{
     background-color: {p['rail_hover']};

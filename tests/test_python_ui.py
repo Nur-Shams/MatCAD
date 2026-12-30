@@ -45,7 +45,7 @@ def test_modo_tool_tabs_and_phase2_live():
 def test_splash_and_pie_menu(qapp):
     img = resolve_splash_image()
     assert img is not None and img.exists()
-    splash = MatCadSplashScreen(version="0.3.1")
+    splash = MatCadSplashScreen(version="0.4.0")
     splash.set_progress(0.65, "Testing splash progress...")
     pix = splash.grab()
     assert pix.width() == 760 and pix.height() == 428
@@ -162,7 +162,7 @@ def test_modo_maya_mainwindow_phase2_ui(qapp, tmp_path: Path):
     win.show()
     qapp.processEvents()
 
-    # Equal-width Blender-style vertical icon rail (30px rail, 26px buttons) & Selection toolset box in Basic tab
+    # Equal-width Blender-style vertical icon rail (36px rail, 30x28 buttons, 18x18 icons) & Selection toolset box in Basic tab
     widths = [b.width() for b in win.rail_buttons]
     assert len(widths) == len(MODO_TOOL_TABS)
     assert all(w == widths[0] and 24 <= w <= 34 for w in widths)
@@ -170,6 +170,7 @@ def test_modo_maya_mainwindow_phase2_ui(qapp, tmp_path: Path):
     for b, (tab_name, _) in zip(win.rail_buttons, MODO_TOOL_TABS):
         assert b.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
         assert not b.icon().isNull()
+        assert b.iconSize().width() == 18 and b.iconSize().height() == 18
         assert tab_name in b.toolTip()
 
     basic_page = win._tool_pages.widget(0)
@@ -433,4 +434,224 @@ def test_14_fixes_and_improvements(qapp):
         assert win._menu_bar.actionGeometry(act).bottom() <= win._menu_bar.height(), act.text()
 
     win.close()
+
+
+def test_scene_outliner_lighting_and_edge_fixes(qapp):
+    from PySide6.QtGui import QColor
+    from matcad.viewport_settings import ViewportSettingsDialog
+
+    win = MatCadMainWindow(backend="auto", preset="studio", shader_dir=resolve_shader_dir())
+    win.resize(1440, 860)
+    win.show()
+    qapp.processEvents()
+
+    # 1. Item mode empty-space deselect clears selection box/highlight/gizmo, keeps faded Outliner row
+    win._set_selection_mode("item")
+    win._set_gizmo_tool("move")
+    active_id = win.session.selected_item_id()
+    assert active_id is not None
+    res = win.session.pane_pick_at(0, 0.98, 0.98, 16.0 / 9.0, False, 1024.0, 768.0)
+    assert res["hit"] is False and res["items"] == 0
+    assert win.session.get_gizmo_screen_data(0, 1024.0, 768.0)["visible"] is False
+    items = win.session.list_items()
+    act_item = next(it for it in items if it["id"] == active_id)
+    assert act_item["selected"] is False
+    assert act_item["active"] is True
+
+    win._refresh_item_list()
+    root = win._item_tree.topLevelItem(0)
+    assert root is not None and root.text(0) == "Scene Collection"
+    col_node = root.child(0)
+    assert col_node is not None and col_node.text(0) == "Collection"
+    found_faded = False
+    found_cam = False
+    found_light = False
+    for i in range(col_node.childCount()):
+        ch = col_node.child(i)
+        if ch.text(0) == "Camera":
+            found_cam = True
+        elif ch.text(0) == "Key Light":
+            found_light = True
+        data = ch.data(0, 0x0100)  # Qt.ItemDataRole.UserRole
+        if isinstance(data, tuple) and data == ("item", active_id):
+            bg = ch.background(0).color()
+            found_faded = (bg.alpha() > 0 and bg.blue() > bg.red())
+    assert found_cam and found_light and found_faded
+
+    # 2. Selection box toggle & color override
+    win.session.select_item(active_id)
+    win.session.set_pane_settings(0, {
+        "use_local_display": True,
+        "show_selection_box": False,
+        "selection_box_color": [0.2, 0.9, 0.6],
+    })
+    ps = win.session.get_pane_settings(0)
+    assert ps["show_selection_box"] is False
+    assert ps["selection_box_color"][1] == pytest.approx(0.9, abs=1e-3)
+    win.render_visible_viewports()
+
+    # 3. Collection create / active / eye / render camera toggles
+    cid2 = win.session.create_collection("Props")
+    win.session.set_item_collection(active_id, cid2)
+    win.session.set_collection_visible(cid2, False)
+    it2 = next(it for it in win.session.list_items() if it["id"] == active_id)
+    assert it2["effective_visible"] is False
+    win.session.set_collection_visible(cid2, True)
+    win.session.set_collection_render_enabled(cid2, False)
+    assert any(c["id"] == cid2 and not c["render_enabled"] for c in win.session.list_collections())
+    win.session.set_collection_active(cid2, False)
+    it2 = next(it for it in win.session.list_items() if it["id"] == active_id)
+    assert it2["effective_visible"] is False
+    win.session.set_collection_active(cid2, True)
+    win.session.set_item_render_enabled(active_id, False)
+    it2 = next(it for it in win.session.list_items() if it["id"] == active_id)
+    assert it2["render_enabled"] is False
+    lights = win.session.list_lights()
+    assert len(lights) >= 1
+    win.session.set_light_visible(lights[0]["id"], False)
+    win.session.set_light_render_enabled(lights[0]["id"], False)
+    assert win.session.list_lights()[0]["visible"] is False
+    assert win.session.list_lights()[0]["render_enabled"] is False
+
+    # 4. Global & local viewport lighting controls + ViewportSettingsDialog
+    win.session.set_global_lighting_settings({
+        "key_intensity": 1.4,
+        "ambient_strength": 0.5,
+        "specular_strength": 0.2,
+        "ao_strength": 0.15,
+        "light_azimuth_deg": 30.0,
+        "light_elevation_deg": 60.0,
+    })
+    gl = win.session.get_global_lighting_settings()
+    assert gl["key_intensity"] == pytest.approx(1.4, abs=1e-3)
+    assert gl["specular_strength"] == pytest.approx(0.2, abs=1e-3)
+
+    vs = ViewportSettingsDialog(
+        0, win.session.get_pane_settings(0), win.settings,
+        lambda ovr: win.session.set_pane_settings(0, ovr),
+        lambda: win.session.reset_pane_settings(0),
+        win,
+    )
+    vs._g_light.setChecked(True)
+    vs._spin_spec.setValue(0.10)
+    vs._apply()
+    assert win.session.get_pane_settings(0)["use_local_lighting"] is True
+    assert win.session.get_pane_settings(0)["specular_strength"] == pytest.approx(0.10, abs=1e-3)
+    vs.close()
+
+    # 5. Solid Polygon mode, zoomed-out Edge mode, and GPU overlays path
+    win.session.load_preset("studio")
+    win.viewport_panes[0].set_shading("solid")
+    win._set_selection_mode("polygon")
+    win.render_visible_viewports()
+
+    win._set_selection_mode("edge")
+    win.session.pane_camera_zoom(0, -4500.0)
+    win.render_visible_viewports()
+
+    win.session.pane_frame_scene(0)
+    win._set_selection_mode("item")
+    win._set_gizmo_tool("combined")
+    mv, rw, rh, stats = win.session.render_pane(0, 640, 360, True)
+    assert rw == 640 and rh == 360 and len(mv) == 640 * 360 * 4
+    assert stats["triangles"] > 0
+
+    win.close()
+
+
+def test_item_deletion_confirmation_and_undo(qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    win = MatCadMainWindow(backend="auto", preset="studio", shader_dir=resolve_shader_dir())
+    win.resize(1440, 860)
+    win.show()
+    qapp.processEvents()
+
+    # Minus button exists at the left of the Items toolbar with a non-null icon and active state
+    assert hasattr(win, "_btn_del_item") and not win._btn_del_item.icon().isNull()
+    win._set_selection_mode("item")
+    win.refresh_all()
+    assert win._btn_del_item.isEnabled()
+
+    # Deselecting disables the minus button
+    win._clear_selection()
+    assert not win._btn_del_item.isEnabled()
+
+    # Re-select an item and verify cancel leaves scene intact
+    initial_items = win.session.list_items()
+    assert len(initial_items) >= 2
+    target = initial_items[0]
+    win.session.select_item(target["id"])
+    win.refresh_all()
+    assert win._btn_del_item.isEnabled()
+
+    seen_calls = []
+
+    def fake_confirm_cancel(targets):
+        seen_calls.append(("cancel", [t["name"] for t in targets]))
+        return False
+
+    monkeypatch.setattr(win, "_confirm_delete_items", fake_confirm_cancel)
+    assert win._request_delete_selected_items(from_outliner=True, confirm=True) is False
+    assert len(win.session.list_items()) == len(initial_items)
+    assert seen_calls[-1] == ("cancel", [target["name"]])
+
+    # Focus guard: Delete in filter box must NOT trigger deletion
+    win._item_filter.setFocus()
+    qapp.processEvents()
+    called_before = len(seen_calls)
+    win._on_delete_pressed()
+    assert len(seen_calls) == called_before
+    assert len(win.session.list_items()) == len(initial_items)
+
+    # Mode guard: Delete in Polygon mode with viewport focus must NOT delete the whole item
+    win._set_selection_mode("polygon")
+    win.viewport_panes[0].canvas.setFocus()
+    qapp.processEvents()
+    win._on_delete_pressed()
+    assert len(seen_calls) == called_before
+    assert len(win.session.list_items()) == len(initial_items)
+
+    # Confirm via QMessageBox monkeypatch (Delete button clicked) -> deletes item, Undo restores & selects, Redo re-deletes
+    monkeypatch.undo()
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: (self.clickedButton() or self.buttons()[0], 0)[1])
+    orig_add_button = QMessageBox.addButton
+    created_boxes = []
+
+    def spy_add_button(self, text, role):
+        btn = orig_add_button(self, text, role)
+        created_boxes.append((self, text, btn))
+        return btn
+
+    def fake_exec(self):
+        # Verify single-item dialog text & Undo hint, then click "Delete"
+        assert target["name"] in self.text()
+        assert "Undo" in self.informativeText()
+        del_btn = next(b for bx, t, b in created_boxes if bx is self and t == "Delete")
+        self._fake_clicked = del_btn
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "addButton", spy_add_button)
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda self: getattr(self, "_fake_clicked", None))
+
+    win._set_selection_mode("item")
+    assert win._request_delete_selected_items(from_outliner=False, confirm=True) is True
+    assert len(win.session.list_items()) == len(initial_items) - 1
+    assert all(it["id"] != target["id"] for it in win.session.list_items())
+
+    win._do_undo()
+    after_undo = win.session.list_items()
+    assert len(after_undo) == len(initial_items)
+    restored = next(it for it in after_undo if it["id"] == target["id"])
+    assert restored["selected"] is True
+
+    win._do_redo()
+    assert len(win.session.list_items()) == len(initial_items) - 1
+
+    win._do_undo()
+    assert len(win.session.list_items()) == len(initial_items)
+    win.close()
+
+
 

@@ -1,4 +1,5 @@
 #include "matcad/bvh.hpp"
+#include "matcad/gpu_overlay.hpp"
 #include "matcad/io.hpp"
 #include "matcad/math.hpp"
 #include "matcad/mesh.hpp"
@@ -241,6 +242,10 @@ struct ViewportPaneState {
     ViewportDisplaySettings local_display{};
     bool use_local_exposure = false;
     float local_exposure = 1.0f;
+    bool use_local_lighting = false;
+    ViewportLightingSettings local_lighting{};
+    bool render_preview_mode = false;
+    PaneOverlayUiState overlay_ui{};
 };
 
 struct ActiveGizmoDrag {
@@ -332,10 +337,14 @@ void apply_display_dict(const py::dict& d, ViewportDisplaySettings& out) {
     if (d.contains("override_shading_color")) {
         out.override_shading_color = param_bool(d, "override_shading_color", out.override_shading_color);
     }
+    if (d.contains("show_selection_box")) {
+        out.show_selection_box = param_bool(d, "show_selection_box", out.show_selection_box);
+    }
     out.shading_color = parse_rgb_dict_field(d, "shading_color", out.shading_color);
     out.wire_color = parse_rgb_dict_field(d, "wire_color", out.wire_color);
     out.vertex_color = parse_rgb_dict_field(d, "vertex_color", out.vertex_color);
     out.selection_color = parse_rgb_dict_field(d, "selection_color", out.selection_color);
+    out.selection_box_color = parse_rgb_dict_field(d, "selection_box_color", out.selection_box_color);
 }
 
 py::dict display_to_dict(const ViewportDisplaySettings& ds) {
@@ -348,6 +357,42 @@ py::dict display_to_dict(const ViewportDisplaySettings& ds) {
     d["wire_color"] = ds.wire_color;
     d["vertex_color"] = ds.vertex_color;
     d["selection_color"] = ds.selection_color;
+    d["show_selection_box"] = ds.show_selection_box;
+    d["selection_box_color"] = ds.selection_box_color;
+    return d;
+}
+
+void apply_lighting_dict(const py::dict& d, ViewportLightingSettings& out) {
+    if (d.contains("key_intensity")) {
+        out.key_intensity = std::clamp(param_float(d, "key_intensity", out.key_intensity), 0.0f, 8.0f);
+    }
+    if (d.contains("ambient_strength")) {
+        out.ambient_strength = std::clamp(param_float(d, "ambient_strength", out.ambient_strength), 0.0f, 2.5f);
+    }
+    if (d.contains("specular_strength")) {
+        out.specular_strength = std::clamp(param_float(d, "specular_strength", out.specular_strength), 0.0f, 2.5f);
+    }
+    if (d.contains("ao_strength")) {
+        out.ao_strength = std::clamp(param_float(d, "ao_strength", out.ao_strength), 0.0f, 2.5f);
+    }
+    if (d.contains("light_azimuth_deg")) {
+        out.light_azimuth_deg = std::clamp(param_float(d, "light_azimuth_deg", out.light_azimuth_deg), -180.0f, 180.0f);
+    }
+    if (d.contains("light_elevation_deg")) {
+        out.light_elevation_deg = std::clamp(param_float(d, "light_elevation_deg", out.light_elevation_deg), 5.0f, 89.0f);
+    }
+    out.key_color = parse_rgb_dict_field(d, "key_color", out.key_color);
+}
+
+py::dict lighting_to_dict(const ViewportLightingSettings& ls) {
+    py::dict d;
+    d["key_intensity"] = ls.key_intensity;
+    d["ambient_strength"] = ls.ambient_strength;
+    d["specular_strength"] = ls.specular_strength;
+    d["ao_strength"] = ls.ao_strength;
+    d["light_azimuth_deg"] = ls.light_azimuth_deg;
+    d["light_elevation_deg"] = ls.light_elevation_deg;
+    d["key_color"] = ls.key_color;
     return d;
 }
 
@@ -377,7 +422,8 @@ void append_thick_line(
     std::vector<OverlayVertex>& tris,
     const Vec3& a, const Vec3& b,
     float width_px, const std::array<float, 4>& col,
-    const OrbitCamera& cam, float vp_h, float depth_pull = 0.0f) {
+    const OrbitCamera& cam, float vp_h, float depth_pull = 0.0f,
+    float max_pull = 1.0e9f) {
     Vec3 eye = cam.eye();
     Vec3 dir = b - a;
     if (dir.length_squared() < 1.0e-9f) return;
@@ -390,7 +436,8 @@ void append_thick_line(
     if (slen < 1.0e-6f) return;
     side = side / slen;
     float half_w = 0.5f * std::max(width_px, 0.6f) * pixel_world_size_at(mid, cam, vp_h);
-    Vec3 pull = -view_dir * depth_pull;
+    float eff_pull = std::min(depth_pull, max_pull);
+    Vec3 pull = -view_dir * eff_pull;
     Vec3 p0 = a + pull - side * half_w;
     Vec3 p1 = a + pull + side * half_w;
     Vec3 p2 = b + pull + side * half_w;
@@ -408,17 +455,21 @@ void append_vertex_dot(
     const Vec3& p, float size_px,
     const std::array<float, 4>& fill_col,
     const std::array<float, 4>& border_col,
-    const OrbitCamera& cam, float vp_h) {
+    const OrbitCamera& cam, float vp_h,
+    float max_pull = 1.0e9f,
+    bool draw_border = true) {
     Vec3 eye = cam.eye();
     Vec3 fwd = (cam.target - eye).normalized();
     Vec3 right = fwd.cross(cam.up_vector()).normalized();
     if (right.length_squared() < 0.1f) right = Vec3::unit_x();
     Vec3 up = right.cross(fwd).normalized();
     float pws = pixel_world_size_at(p, cam, vp_h);
-    float hr = 0.5f * std::max(size_px, 2.5f) * pws;
-    float bo = hr + 1.35f * pws;
-    Vec3 bp = p - fwd * std::max(0.018f, 3.2f * pws);
-    Vec3 fp = p - fwd * std::max(0.024f, 4.4f * pws);
+    float hr = 0.5f * std::max(size_px, 1.5f) * pws;
+    float bo = hr + 1.15f * pws;
+    float pull_b = std::min(std::max(0.004f, 1.4f * pws), max_pull);
+    float pull_f = std::min(std::max(0.006f, 2.0f * pws), max_pull * 1.18f);
+    Vec3 bp = p - fwd * pull_b;
+    Vec3 fp = p - fwd * pull_f;
 
     auto push_quad = [&](const Vec3& c, float h, const std::array<float, 4>& col) {
         Vec3 q0 = c - right * h - up * h;
@@ -432,7 +483,9 @@ void append_vertex_dot(
         tris.push_back(make_ov(q2, col));
         tris.push_back(make_ov(q3, col));
     };
-    push_quad(bp, bo, border_col);
+    if (draw_border) {
+        push_quad(bp, bo, border_col);
+    }
     push_quad(fp, hr, fill_col);
 }
 
@@ -601,8 +654,11 @@ public:
             d["id"] = id.raw();
             d["name"] = inst.name;
             d["visible"] = inst.visible;
-            d["selected"] = selected_instances_.count(id) > 0 ||
-                            (selected_instance_.has_value() && (*selected_instance_ == id));
+            d["render_enabled"] = inst.render_enabled;
+            d["collection_id"] = inst.collection_id;
+            d["effective_visible"] = scene_.is_instance_viewport_visible(inst);
+            d["selected"] = selected_instances_.count(id) > 0;
+            d["active"] = selected_instance_.has_value() && (*selected_instance_ == id);
             if (const HalfEdgeMesh* m = scene_.meshes.get(inst.mesh)) {
                 d["verts"] = m->vertices.size();
                 d["edges"] = m->edges.size();
@@ -641,14 +697,165 @@ public:
             selected_instance_ = id;
             mesh_selection_.clear();
             falloff_dirty_ = true;
-            overlay_dirty_ = true;
         }
+        overlay_dirty_ = true;
+    }
+
+    void clear_item_selection() {
+        selected_instances_.clear();
+        overlay_dirty_ = true;
+    }
+
+    py::dict delete_items(const std::vector<uint64_t>& raw_ids) {
+        if (active_tool_.active) {
+            cancel_interactive_tool();
+        }
+        std::vector<DeletedInstanceEntry> entries;
+        std::unordered_set<InstanceId> seen;
+        py::list names;
+        for (uint64_t raw_id : raw_ids) {
+            InstanceId id = InstanceId::from_raw(raw_id);
+            if (!seen.insert(id).second) continue;
+            if (const SceneInstance* inst = scene_.instances.get(id)) {
+                entries.push_back(DeletedInstanceEntry{id, *inst});
+                names.append(inst->name);
+            }
+        }
+        py::dict out;
+        if (entries.empty()) {
+            out["ok"] = false;
+            out["deleted_count"] = 0;
+            out["deleted_names"] = names;
+            return out;
+        }
+        for (const auto& entry : entries) {
+            scene_.instances.erase(entry.id);
+            selected_instances_.erase(entry.id);
+        }
+        int deleted_count = static_cast<int>(entries.size());
+        undo_stack_.push_instance_delete(InstanceDeleteDelta{std::move(entries)});
+        if (!selected_instance_ || !scene_.instances.contains(*selected_instance_)) {
+            mesh_selection_.clear();
+            if (!selected_instances_.empty()) {
+                selected_instance_ = *selected_instances_.begin();
+            } else {
+                selected_instance_.reset();
+            }
+        }
+        blas_cache_.clear();
+        tlas_dirty_ = true;
+        falloff_dirty_ = true;
+        overlay_dirty_ = true;
+        out["ok"] = true;
+        out["deleted_count"] = deleted_count;
+        out["deleted_names"] = names;
+        return out;
+    }
+
+    py::dict delete_item(uint64_t raw_id) {
+        return delete_items({raw_id});
+    }
+
+    py::dict delete_selected_items() {
+        std::vector<uint64_t> ids;
+        ids.reserve(selected_instances_.size());
+        for (InstanceId id : selected_instances_) {
+            ids.push_back(id.raw());
+        }
+        return delete_items(ids);
     }
 
     void set_item_visible(uint64_t raw_id, bool visible) {
         if (SceneInstance* inst = scene_.instances.get(InstanceId::from_raw(raw_id))) {
             inst->visible = visible;
             tlas_dirty_ = true;
+            overlay_dirty_ = true;
+        }
+    }
+
+    void set_item_render_enabled(uint64_t raw_id, bool enabled) {
+        if (SceneInstance* inst = scene_.instances.get(InstanceId::from_raw(raw_id))) {
+            inst->render_enabled = enabled;
+        }
+    }
+
+    void set_item_collection(uint64_t raw_id, uint32_t collection_id) {
+        if (SceneInstance* inst = scene_.instances.get(InstanceId::from_raw(raw_id))) {
+            if (scene_.find_collection(collection_id)) {
+                inst->collection_id = collection_id;
+                tlas_dirty_ = true;
+                overlay_dirty_ = true;
+            }
+        }
+    }
+
+    py::list list_collections() const {
+        py::list out;
+        for (const auto& c : scene_.collections) {
+            py::dict d;
+            d["id"] = c.id;
+            d["name"] = c.name;
+            d["active"] = c.active;
+            d["visible"] = c.visible;
+            d["render_enabled"] = c.render_enabled;
+            out.append(std::move(d));
+        }
+        return out;
+    }
+
+    uint32_t create_collection(const std::string& name) {
+        uint32_t id = scene_.add_collection(name);
+        scene_.active_collection_id = id;
+        return id;
+    }
+
+    void set_collection_active(uint32_t id, bool active) {
+        if (SceneCollection* c = scene_.find_collection(id)) {
+            c->active = active;
+            tlas_dirty_ = true;
+            overlay_dirty_ = true;
+        }
+    }
+
+    void set_collection_visible(uint32_t id, bool visible) {
+        if (SceneCollection* c = scene_.find_collection(id)) {
+            c->visible = visible;
+            tlas_dirty_ = true;
+            overlay_dirty_ = true;
+        }
+    }
+
+    void set_collection_render_enabled(uint32_t id, bool enabled) {
+        if (SceneCollection* c = scene_.find_collection(id)) {
+            c->render_enabled = enabled;
+        }
+    }
+
+    py::list list_lights() const {
+        py::list out;
+        scene_.lights.for_each([&](LightId id, const SceneLight& l) {
+            py::dict d;
+            d["id"] = id.raw();
+            d["name"] = l.name;
+            d["collection_id"] = l.collection_id;
+            d["visible"] = l.visible;
+            d["render_enabled"] = l.render_enabled;
+            d["intensity"] = l.intensity;
+            d["color"] = l.color;
+            out.append(std::move(d));
+        });
+        return out;
+    }
+
+    void set_light_visible(uint64_t raw_id, bool visible) {
+        if (SceneLight* l = scene_.lights.get(LightId::from_raw(raw_id))) {
+            l->visible = visible;
+        }
+    }
+
+    void set_light_render_enabled(uint64_t raw_id, bool enabled) {
+        if (SceneLight* l = scene_.lights.get(LightId::from_raw(raw_id))) {
+            l->render_enabled = enabled;
         }
     }
 
@@ -854,6 +1061,14 @@ public:
         return display_to_dict(render_cfg_.display);
     }
 
+    void set_global_lighting_settings(const py::dict& d) {
+        apply_lighting_dict(d, render_cfg_.lighting);
+    }
+
+    py::dict get_global_lighting_settings() const {
+        return lighting_to_dict(render_cfg_.lighting);
+    }
+
     void set_pane_settings(int pane_id, const py::dict& d) {
         auto& p = pane_ref(pane_id);
         if (d.contains("use_local_bg")) p.use_local_bg = param_bool(d, "use_local_bg", p.use_local_bg);
@@ -870,6 +1085,13 @@ public:
         } else {
             apply_display_dict(d, p.local_display);
         }
+        if (d.contains("use_local_lighting")) p.use_local_lighting = param_bool(d, "use_local_lighting", p.use_local_lighting);
+        if (d.contains("lighting")) {
+            apply_lighting_dict(py::cast<py::dict>(d["lighting"]), p.local_lighting);
+        } else {
+            apply_lighting_dict(d, p.local_lighting);
+        }
+        if (d.contains("render_preview_mode")) p.render_preview_mode = param_bool(d, "render_preview_mode", p.render_preview_mode);
         if (d.contains("use_local_exposure")) p.use_local_exposure = param_bool(d, "use_local_exposure", p.use_local_exposure);
         if (d.contains("exposure")) p.local_exposure = std::clamp(param_float(d, "exposure", p.local_exposure), 0.1f, 4.0f);
         overlay_dirty_ = true;
@@ -898,6 +1120,18 @@ public:
         d["wire_color"] = ds.wire_color;
         d["vertex_color"] = ds.vertex_color;
         d["selection_color"] = ds.selection_color;
+        d["show_selection_box"] = ds.show_selection_box;
+        d["selection_box_color"] = ds.selection_box_color;
+        d["use_local_lighting"] = p.use_local_lighting;
+        const ViewportLightingSettings& ls = p.use_local_lighting ? p.local_lighting : render_cfg_.lighting;
+        d["key_intensity"] = ls.key_intensity;
+        d["ambient_strength"] = ls.ambient_strength;
+        d["specular_strength"] = ls.specular_strength;
+        d["ao_strength"] = ls.ao_strength;
+        d["light_azimuth_deg"] = ls.light_azimuth_deg;
+        d["light_elevation_deg"] = ls.light_elevation_deg;
+        d["key_color"] = ls.key_color;
+        d["render_preview_mode"] = p.render_preview_mode;
         d["use_local_exposure"] = p.use_local_exposure;
         d["exposure"] = p.use_local_exposure ? p.local_exposure : render_cfg_.exposure;
         return d;
@@ -908,6 +1142,7 @@ public:
         p.use_local_bg = false;
         p.use_local_grid = false;
         p.use_local_display = false;
+        p.use_local_lighting = false;
         p.use_local_exposure = false;
         p.show_grid = render_cfg_.show_grid;
         overlay_dirty_ = true;
@@ -1238,7 +1473,7 @@ public:
              tool_pipe_.selection_mode == SelectionMode::Edge) &&
             !selected_instance_) {
             scene_.instances.for_each([&](InstanceId id, const SceneInstance& inst) {
-                if (!selected_instance_ && inst.visible) {
+                if (!selected_instance_ && scene_.is_instance_viewport_visible(inst)) {
                     selected_instance_ = id;
                     selected_instances_.insert(id);
                 }
@@ -2744,7 +2979,27 @@ public:
     }
 
     bool undo() {
+        std::unordered_set<InstanceId> before_ids;
+        for (InstanceId id : scene_.instances.keys()) before_ids.insert(id);
         if (undo_stack_.undo_scene(scene_, selected_instance_)) {
+            for (auto it = selected_instances_.begin(); it != selected_instances_.end();) {
+                if (!scene_.instances.contains(*it)) it = selected_instances_.erase(it);
+                else ++it;
+            }
+            std::vector<InstanceId> restored;
+            for (InstanceId id : scene_.instances.keys()) {
+                if (!before_ids.count(id)) restored.push_back(id);
+            }
+            if (!restored.empty()) {
+                selected_instances_.clear();
+                for (InstanceId id : restored) selected_instances_.insert(id);
+                selected_instance_ = restored.front();
+                mesh_selection_.clear();
+            } else if (selected_instance_ && !scene_.instances.contains(*selected_instance_)) {
+                mesh_selection_.clear();
+                if (!selected_instances_.empty()) selected_instance_ = *selected_instances_.begin();
+                else selected_instance_.reset();
+            }
             blas_cache_.clear();
             tlas_dirty_ = true;
             falloff_dirty_ = true;
@@ -2756,6 +3011,15 @@ public:
 
     bool redo() {
         if (undo_stack_.redo_scene(scene_, selected_instance_)) {
+            for (auto it = selected_instances_.begin(); it != selected_instances_.end();) {
+                if (!scene_.instances.contains(*it)) it = selected_instances_.erase(it);
+                else ++it;
+            }
+            if (selected_instance_ && !scene_.instances.contains(*selected_instance_)) {
+                mesh_selection_.clear();
+                if (!selected_instances_.empty()) selected_instance_ = *selected_instances_.begin();
+                else selected_instance_.reset();
+            }
             blas_cache_.clear();
             tlas_dirty_ = true;
             falloff_dirty_ = true;
@@ -2830,10 +3094,73 @@ public:
     }
 
     py::tuple render_frame() {
-        return render_pane(0, renderer_.width(), renderer_.height());
+        return render_pane(0, renderer_.width(), renderer_.height(), false);
     }
 
-    py::tuple render_pane(int pane_id, uint32_t width, uint32_t height) {
+    bool attach_pane_native_surface(int pane_id, uint64_t native_handle, uint32_t width, uint32_t height) {
+        return renderer_.attach_native_surface(pane_id, native_handle, std::max(width, 1u), std::max(height, 1u));
+    }
+
+    void detach_pane_native_surface(int pane_id) {
+        renderer_.detach_native_surface(pane_id);
+    }
+
+    bool has_pane_native_surface(int pane_id) const {
+        return renderer_.has_native_surface(pane_id);
+    }
+
+    void set_pane_overlay_ui_state(int pane_id, const py::dict& d) {
+        auto& ui = pane_ref(pane_id).overlay_ui;
+        auto get_str = [&](const char* k, const std::string& def) -> std::string {
+            if (!d.contains(k)) return def;
+            try { return py::cast<std::string>(d[k]); } catch (...) { return def; }
+        };
+        if (d.contains("gizmo_mode")) ui.gizmo_mode = get_str("gizmo_mode", ui.gizmo_mode);
+        if (d.contains("hovered_gizmo_axis")) ui.hovered_gizmo_axis = get_str("hovered_gizmo_axis", ui.hovered_gizmo_axis);
+        if (d.contains("active_gizmo_axis")) ui.active_gizmo_axis = get_str("active_gizmo_axis", ui.active_gizmo_axis);
+        if (d.contains("active_tool_id")) ui.active_tool_id = get_str("active_tool_id", ui.active_tool_id);
+        if (d.contains("active_tool_label")) ui.active_tool_label = get_str("active_tool_label", ui.active_tool_label);
+        if (d.contains("active_tool_param_label")) ui.active_tool_param_label = get_str("active_tool_param_label", ui.active_tool_param_label);
+        if (d.contains("active_tool_param_value")) ui.active_tool_param_value = get_str("active_tool_param_value", ui.active_tool_param_value);
+        if (d.contains("active_handle_part")) ui.active_handle_part = get_str("active_handle_part", ui.active_handle_part);
+        if (d.contains("marquee_active")) ui.marquee_active = param_bool(d, "marquee_active", ui.marquee_active);
+        if (d.contains("marquee_x0")) ui.marquee_x0 = param_float(d, "marquee_x0", ui.marquee_x0);
+        if (d.contains("marquee_y0")) ui.marquee_y0 = param_float(d, "marquee_y0", ui.marquee_y0);
+        if (d.contains("marquee_x1")) ui.marquee_x1 = param_float(d, "marquee_x1", ui.marquee_x1);
+        if (d.contains("marquee_y1")) ui.marquee_y1 = param_float(d, "marquee_y1", ui.marquee_y1);
+        if (d.contains("show_hud")) ui.show_hud = param_bool(d, "show_hud", ui.show_hud);
+        if (d.contains("hud_mode_label")) ui.hud_mode_label = get_str("hud_mode_label", ui.hud_mode_label);
+        if (d.contains("hud_stats_text")) ui.hud_stats_text = get_str("hud_stats_text", ui.hud_stats_text);
+        if (d.contains("hud_backend_label")) ui.hud_backend_label = get_str("hud_backend_label", ui.hud_backend_label);
+        if (d.contains("hud_banner_text")) ui.hud_banner_text = get_str("hud_banner_text", ui.hud_banner_text);
+    }
+
+    py::dict render_pane_native(int pane_id, uint32_t width, uint32_t height) {
+        uint32_t w = std::max(width, 1u);
+        uint32_t h = std::max(height, 1u);
+        if (renderer_.width() != w || renderer_.height() != h) {
+            renderer_.resize(w, h);
+        }
+        auto& pane = pane_ref(pane_id);
+        OrbitCamera prev_cam = scene_.camera;
+        ShadingMode prev_shading = scene_.shading_mode;
+        scene_.camera = pane.camera;
+        scene_.shading_mode = pane.shading;
+
+        RenderGraphConfig eff_cfg = build_pane_render_cfg(pane);
+        overlay_dirty_ = false;
+        rebuild_selection_overlay(pane_id, static_cast<float>(w), static_cast<float>(h), eff_cfg.display, true);
+        sync_scene_with_falloff();
+
+        RenderStats stats = renderer_.render_scene_to_surface(pane_id, scene_, selected_instance_, eff_cfg);
+        if (pane_id != 0) {
+            scene_.camera = prev_cam;
+            scene_.shading_mode = prev_shading;
+        }
+        return stats_to_dict(stats);
+    }
+
+    py::tuple render_pane(int pane_id, uint32_t width, uint32_t height, bool gpu_overlays = false) {
         uint32_t w = std::max(width, 1u);
         uint32_t h = std::max(height, 1u);
         if (renderer_.width() != w || renderer_.height() != h) {
@@ -2847,43 +3174,12 @@ public:
         scene_.camera = pane.camera;
         scene_.shading_mode = pane.shading;
 
-        RenderGraphConfig eff_cfg = render_cfg_;
-        eff_cfg.show_grid = pane.show_grid;
-        if (pane.use_local_bg) {
-            eff_cfg.bg_color = {pane.local_bg_color[0], pane.local_bg_color[1], pane.local_bg_color[2], 1.0f};
-        }
-        if (pane.use_local_grid) {
-            eff_cfg.grid = pane.local_grid;
-        }
-        if (pane.use_local_display) {
-            eff_cfg.display = pane.local_display;
-        }
-        if (pane.use_local_exposure) {
-            eff_cfg.exposure = pane.local_exposure;
-        }
-        eff_cfg.selected_instances.assign(selected_instances_.begin(), selected_instances_.end());
-        eff_cfg.item_mode_active = (tool_pipe_.selection_mode == SelectionMode::Item);
+        RenderGraphConfig eff_cfg = build_pane_render_cfg(pane);
 
         // Always rebuild screen-space thickness overlays for the active pane camera & resolution
         overlay_dirty_ = false;
-        rebuild_selection_overlay(pane_id, static_cast<float>(w), static_cast<float>(h), eff_cfg.display);
-
-        Mat4 active_world = Mat4::identity();
-        if (selected_instance_) {
-            if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
-                active_world = inst->transform.to_matrix();
-            }
-        }
-        ToolPipe snap = tool_pipe_;
-        snap.falloff = current_falloff_for_active();
-        bool do_falloff = falloff_dirty_;
-        falloff_dirty_ = false;
-
-        renderer_.sync_scene(scene_, [&](MeshId, const std::vector<std::array<float, 3>>& pos)
-            -> std::optional<std::vector<float>> {
-            if (!do_falloff) return std::nullopt;
-            return compute_corner_falloff(pos, snap, active_world);
-        });
+        rebuild_selection_overlay(pane_id, static_cast<float>(w), static_cast<float>(h), eff_cfg.display, gpu_overlays);
+        sync_scene_with_falloff();
 
         RenderStats stats = renderer_.render_scene(scene_, selected_instance_, eff_cfg);
 
@@ -2900,6 +3196,49 @@ public:
             static_cast<py::ssize_t>(rw) * static_cast<py::ssize_t>(rh) * 4,
             /*readonly=*/true);
         return py::make_tuple(std::move(mv), rw, rh, stats_to_dict(stats));
+    }
+
+    RenderGraphConfig build_pane_render_cfg(const ViewportPaneState& pane) const {
+        RenderGraphConfig eff_cfg = render_cfg_;
+        eff_cfg.show_grid = pane.show_grid;
+        if (pane.use_local_bg) {
+            eff_cfg.bg_color = {pane.local_bg_color[0], pane.local_bg_color[1], pane.local_bg_color[2], 1.0f};
+        }
+        if (pane.use_local_grid) {
+            eff_cfg.grid = pane.local_grid;
+        }
+        if (pane.use_local_display) {
+            eff_cfg.display = pane.local_display;
+        }
+        if (pane.use_local_lighting) {
+            eff_cfg.lighting = pane.local_lighting;
+        }
+        if (pane.use_local_exposure) {
+            eff_cfg.exposure = pane.local_exposure;
+        }
+        eff_cfg.render_preview_mode = pane.render_preview_mode;
+        eff_cfg.selected_instances.assign(selected_instances_.begin(), selected_instances_.end());
+        eff_cfg.item_mode_active = (tool_pipe_.selection_mode == SelectionMode::Item);
+        return eff_cfg;
+    }
+
+    void sync_scene_with_falloff() {
+        Mat4 active_world = Mat4::identity();
+        if (selected_instance_) {
+            if (const SceneInstance* inst = scene_.instances.get(*selected_instance_)) {
+                active_world = inst->transform.to_matrix();
+            }
+        }
+        ToolPipe snap = tool_pipe_;
+        snap.falloff = current_falloff_for_active();
+        bool do_falloff = falloff_dirty_;
+        falloff_dirty_ = false;
+
+        renderer_.sync_scene(scene_, [&](MeshId, const std::vector<std::array<float, 3>>& pos)
+            -> std::optional<std::vector<float>> {
+            if (!do_falloff) return std::nullopt;
+            return compute_corner_falloff(pos, snap, active_world);
+        });
     }
 
     void save_screenshot_ppm(const std::string& path) const {
@@ -3249,17 +3588,29 @@ private:
         return Falloff::radial(center, radial_radius_);
     }
 
-    void rebuild_selection_overlay(int pane_id, float vp_w, float vp_h, const ViewportDisplaySettings& disp) {
-        (void)vp_w;
+    void rebuild_selection_overlay(int pane_id, float vp_w, float vp_h, const ViewportDisplaySettings& disp,
+                                   bool gpu_overlays = false) {
         std::vector<OverlayVertex> tris;
         std::vector<OverlayVertex> lines;
-        const OrbitCamera& cam = pane_ref(pane_id).camera;
+        auto& pane = pane_ref(pane_id);
+        const OrbitCamera& cam = pane.camera;
+        Vec3 eye = cam.eye();
+        Mat4 vp_mat = cam.view_proj(std::max(vp_w, 1.0f) / std::max(vp_h, 1.0f));
+        auto to_eye_at = [&](const Vec3& p) {
+            return cam.orthographic ? (eye - cam.target).normalized() : (eye - p).normalized();
+        };
 
         auto to_lin = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
         const std::array<float, 4> sel_col = {
             to_lin(disp.selection_color[0]) * 1.35f,
             to_lin(disp.selection_color[1]) * 1.35f,
             to_lin(disp.selection_color[2]) * 1.35f,
+            1.0f,
+        };
+        const std::array<float, 4> sel_box_col = {
+            to_lin(disp.selection_box_color[0]) * 1.35f,
+            to_lin(disp.selection_box_color[1]) * 1.35f,
+            to_lin(disp.selection_box_color[2]) * 1.35f,
             1.0f,
         };
         const std::array<float, 4> sel_fill = {
@@ -3290,76 +3641,137 @@ private:
         const float edge_w = std::max(disp.edge_thickness, 0.8f);
         const float vert_sz = std::max(disp.vertex_point_size, 3.0f);
 
-        // --- ITEM MODE: unmistakable thick selection outline + 3D corner brackets ---
+        // --- ITEM MODE: optional 3D selection box (corner brackets) + subtle cage ---
         if (tool_pipe_.selection_mode == SelectionMode::Item) {
-            for (InstanceId iid : selected_instances_) {
-                const SceneInstance* inst = scene_.instances.get(iid);
-                if (!inst || !inst->visible) continue;
-                const HalfEdgeMesh* m = scene_.meshes.get(inst->mesh);
-                if (!m) continue;
-                Mat4 world = inst->transform.to_matrix();
-                Aabb wb = m->bounds().transform(world);
-                Vec3 mn = wb.min, mx = wb.max;
-                Vec3 sz = wb.size();
-                float arm = std::max(std::min({sz.x, sz.y, sz.z}) * 0.22f, 0.08f);
-                // 3D AABB corner brackets
-                Vec3 corners[8] = {
-                    {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z},
-                    {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z},
-                };
-                for (int ci = 0; ci < 8; ++ci) {
-                    const Vec3& c = corners[ci];
-                    float sx = (c.x == mn.x) ? arm : -arm;
-                    float sy = (c.y == mn.y) ? arm : -arm;
-                    float szv = (c.z == mn.z) ? arm : -arm;
-                    append_thick_line(tris, c, {c.x + sx, c.y, c.z}, edge_w + 0.9f, sel_col, cam, vp_h, 0.004f);
-                    append_thick_line(tris, c, {c.x, c.y + sy, c.z}, edge_w + 0.9f, sel_col, cam, vp_h, 0.004f);
-                    append_thick_line(tris, c, {c.x, c.y, c.z + szv}, edge_w + 0.9f, sel_col, cam, vp_h, 0.004f);
-                }
-                // Crisp wireframe silhouette cage on selected items (skip on 1M+ stress meshes)
-                if (m->edges.size() <= 18000) {
-                    m->edges.for_each([&](EdgeId eid, const Edge&) {
-                        if (auto pair = m->edge_vertices(eid)) {
-                            Vec3 a = world.transform_point3(m->vertices[pair->first].position);
-                            Vec3 b = world.transform_point3(m->vertices[pair->second].position);
-                            lines.push_back(make_ov(a, {sel_col[0], sel_col[1], sel_col[2], 0.85f}));
-                            lines.push_back(make_ov(b, {sel_col[0], sel_col[1], sel_col[2], 0.85f}));
-                        }
-                    });
+            if (disp.show_selection_box) {
+                for (InstanceId iid : selected_instances_) {
+                    const SceneInstance* inst = scene_.instances.get(iid);
+                    if (!inst || !scene_.is_instance_viewport_visible(*inst)) continue;
+                    const HalfEdgeMesh* m = scene_.meshes.get(inst->mesh);
+                    if (!m) continue;
+                    Mat4 world = inst->transform.to_matrix();
+                    Aabb wb = m->bounds().transform(world);
+                    Vec3 mn = wb.min, mx = wb.max;
+                    Vec3 sz = wb.size();
+                    float mesh_min_ext = std::max(std::min({sz.x, sz.y, sz.z}), 0.05f);
+                    float max_pull = mesh_min_ext * 0.008f;
+                    float arm = std::max(std::min({sz.x, sz.y, sz.z}) * 0.22f, 0.08f);
+                    Vec3 corners[8] = {
+                        {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z},
+                        {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z},
+                    };
+                    for (int ci = 0; ci < 8; ++ci) {
+                        const Vec3& c = corners[ci];
+                        float sx = (c.x == mn.x) ? arm : -arm;
+                        float sy = (c.y == mn.y) ? arm : -arm;
+                        float szv = (c.z == mn.z) ? arm : -arm;
+                        append_thick_line(tris, c, {c.x + sx, c.y, c.z}, edge_w + 0.9f, sel_box_col, cam, vp_h, 0.004f, max_pull);
+                        append_thick_line(tris, c, {c.x, c.y + sy, c.z}, edge_w + 0.9f, sel_box_col, cam, vp_h, 0.004f, max_pull);
+                        append_thick_line(tris, c, {c.x, c.y, c.z + szv}, edge_w + 0.9f, sel_box_col, cam, vp_h, 0.004f, max_pull);
+                    }
+                    if (m->edges.size() <= 18000) {
+                        std::array<float, 4> cage_col = {sel_box_col[0], sel_box_col[1], sel_box_col[2], 0.72f};
+                        m->edges.for_each([&](EdgeId eid, const Edge&) {
+                            if (auto pair = m->edge_vertices(eid)) {
+                                Vec3 a = world.transform_point3(m->vertices[pair->first].position);
+                                Vec3 b = world.transform_point3(m->vertices[pair->second].position);
+                                lines.push_back(make_ov(a, cage_col));
+                                lines.push_back(make_ov(b, cage_col));
+                            }
+                        });
+                    }
                 }
             }
         } else if (selected_instance_) {
             const SceneInstance* inst = scene_.instances.get(*selected_instance_);
-            const HalfEdgeMesh* mesh = inst ? scene_.meshes.get(inst->mesh) : nullptr;
+            const HalfEdgeMesh* mesh = (inst && scene_.is_instance_viewport_visible(*inst))
+                                           ? scene_.meshes.get(inst->mesh)
+                                           : nullptr;
             if (inst && mesh) {
                 Mat4 world = inst->transform.to_matrix();
+                Vec3 sz = mesh->bounds().transform(world).size();
+                float mesh_min_ext = std::max(std::min({sz.x, sz.y, sz.z}), 0.05f);
+                float max_pull = mesh_min_ext * 0.006f;
 
-                // --- VERTEX MODE: draw ALL vertices + subtle edge cage + bright selected verts ---
+                // Precompute world-space face normals for front-facing culling (stops back-edge bleed-through!)
+                std::vector<Vec3> face_wn(mesh->faces.slot_count(), Vec3::zero());
+                mesh->faces.for_each([&](FaceId fid, const Face&) {
+                    face_wn[fid.index] = world.transform_vector3(mesh->face_normal(fid)).normalize_or_zero();
+                });
+
+                auto edge_is_front = [&](EdgeId eid, const Vec3& mid) -> bool {
+                    const Edge* e = mesh->edges.get(eid);
+                    if (!e) return false;
+                    const HalfEdge* he = mesh->half_edges.get(e->half_edge);
+                    if (!he || !he->twin.has_value()) return true;
+                    const HalfEdge* tw = mesh->half_edges.get(*he->twin);
+                    if (!tw) return true;
+                    Vec3 te = to_eye_at(mid);
+                    if (he->face.index < face_wn.size() && face_wn[he->face.index].dot(te) > -0.18f) return true;
+                    if (tw->face.index < face_wn.size() && face_wn[tw->face.index].dot(te) > -0.18f) return true;
+                    return false;
+                };
+
+                // Estimate average projected edge length in pixels for zoom-out density attenuation
+                float sum_px = 0.0f;
+                int sample_cnt = 0;
+                size_t total_e = mesh->edges.size();
+                size_t stride = std::max<size_t>(1, total_e / 128);
+                size_t e_idx = 0;
+                mesh->edges.for_each([&](EdgeId eid, const Edge&) {
+                    if ((e_idx++ % stride) != 0 || sample_cnt >= 128) return;
+                    if (auto pair = mesh->edge_vertices(eid)) {
+                        Vec3 a = world.transform_point3(mesh->vertices[pair->first].position);
+                        Vec3 b = world.transform_point3(mesh->vertices[pair->second].position);
+                        auto sa = project_to_screen(a, vp_mat, vp_w, vp_h);
+                        auto sb = project_to_screen(b, vp_mat, vp_w, vp_h);
+                        if (sa && sb) {
+                            sum_px += std::hypot((*sb)[0] - (*sa)[0], (*sb)[1] - (*sa)[1]);
+                            ++sample_cnt;
+                        }
+                    }
+                });
+                float avg_edge_px = (sample_cnt > 0) ? (sum_px / static_cast<float>(sample_cnt)) : 40.0f;
+
+                // --- VERTEX MODE: front-facing edge cage + density-attenuated vertex dots + bright selected verts ---
                 if (tool_pipe_.selection_mode == SelectionMode::Vertex) {
+                    std::vector<uint8_t> vert_front(mesh->vertices.slot_count(), 0);
                     if (mesh->edges.size() <= 30000) {
                         std::array<float, 4> vw = {wire_col[0], wire_col[1], wire_col[2], 0.45f};
                         mesh->edges.for_each([&](EdgeId eid, const Edge&) {
                             if (auto pair = mesh->edge_vertices(eid)) {
                                 Vec3 a = world.transform_point3(mesh->vertices[pair->first].position);
                                 Vec3 b = world.transform_point3(mesh->vertices[pair->second].position);
-                                lines.push_back(make_ov(a, vw));
-                                lines.push_back(make_ov(b, vw));
+                                if (edge_is_front(eid, (a + b) * 0.5f)) {
+                                    vert_front[pair->first.index] = 1;
+                                    vert_front[pair->second.index] = 1;
+                                    lines.push_back(make_ov(a, vw));
+                                    lines.push_back(make_ov(b, vw));
+                                }
                             }
                         });
+                    } else {
+                        std::fill(vert_front.begin(), vert_front.end(), 1);
                     }
                     if (mesh->vertices.size() <= 35000) {
+                        float v_scale = std::clamp(avg_edge_px / 10.0f, 0.25f, 1.0f);
+                        bool draw_border = (avg_edge_px >= 10.0f);
+                        std::array<float, 4> v_fade = {
+                            vert_col[0], vert_col[1], vert_col[2],
+                            vert_col[3] * std::clamp(avg_edge_px / 8.0f, 0.35f, 1.0f),
+                        };
                         mesh->vertices.for_each([&](VertexId vid, const Vertex& v) {
                             Vec3 p = world.transform_point3(v.position);
                             bool is_sel = mesh_selection_.vertices.count(vid) > 0;
                             if (is_sel) {
-                                append_vertex_dot(tris, p, vert_sz * 1.55f, sel_col, dark_border, cam, vp_h);
-                            } else {
-                                append_vertex_dot(tris, p, vert_sz, vert_col, dark_border, cam, vp_h);
+                                append_vertex_dot(tris, p, vert_sz * 1.55f, sel_col, dark_border, cam, vp_h, max_pull * 1.25f, true);
+                            } else if (vid.index < vert_front.size() && vert_front[vid.index]) {
+                                append_vertex_dot(tris, p, vert_sz * v_scale, v_fade, dark_border, cam, vp_h, max_pull, draw_border);
                             }
                         });
                     }
                 }
-                // --- EDGE MODE: draw ALL edges with edge_thickness + bright thick selected edges ---
+                // --- EDGE MODE: front-facing edges with zoom-out attenuation + bright thick selected edges ---
                 else if (tool_pipe_.selection_mode == SelectionMode::Edge) {
                     if (mesh->edges.size() <= 24000) {
                         mesh->edges.for_each([&](EdgeId eid, const Edge&) {
@@ -3367,7 +3779,19 @@ private:
                             if (auto pair = mesh->edge_vertices(eid)) {
                                 Vec3 a = world.transform_point3(mesh->vertices[pair->first].position);
                                 Vec3 b = world.transform_point3(mesh->vertices[pair->second].position);
-                                append_thick_line(tris, a, b, edge_w, wire_col, cam, vp_h, 0.002f);
+                                if (!edge_is_front(eid, (a + b) * 0.5f)) return;
+                                auto sa = project_to_screen(a, vp_mat, vp_w, vp_h);
+                                auto sb = project_to_screen(b, vp_mat, vp_w, vp_h);
+                                float len_px = (sa && sb)
+                                                   ? std::hypot((*sb)[0] - (*sa)[0], (*sb)[1] - (*sa)[1])
+                                                   : avg_edge_px;
+                                if (len_px < 9.0f) {
+                                    float fa = std::clamp(len_px / 9.0f, 0.35f, 1.0f);
+                                    lines.push_back(make_ov(a, {wire_col[0], wire_col[1], wire_col[2], wire_col[3] * fa}));
+                                    lines.push_back(make_ov(b, {wire_col[0], wire_col[1], wire_col[2], wire_col[3] * fa}));
+                                } else {
+                                    append_thick_line(tris, a, b, edge_w, wire_col, cam, vp_h, 0.0012f, max_pull);
+                                }
                             }
                         });
                     }
@@ -3375,14 +3799,27 @@ private:
                         if (auto pair = mesh->edge_vertices(eid)) {
                             Vec3 a = world.transform_point3(mesh->vertices[pair->first].position);
                             Vec3 b = world.transform_point3(mesh->vertices[pair->second].position);
-                            append_thick_line(tris, a, b, edge_w + 1.9f, sel_col, cam, vp_h, 0.006f);
-                            append_vertex_dot(tris, a, std::max(vert_sz * 0.75f, 4.0f), sel_border, dark_border, cam, vp_h);
-                            append_vertex_dot(tris, b, std::max(vert_sz * 0.75f, 4.0f), sel_border, dark_border, cam, vp_h);
+                            append_thick_line(tris, a, b, edge_w + 1.9f, sel_col, cam, vp_h, 0.003f, max_pull * 1.25f);
+                            append_vertex_dot(tris, a, std::max(vert_sz * 0.75f, 4.0f), sel_border, dark_border, cam, vp_h, max_pull * 1.35f, avg_edge_px >= 8.0f);
+                            append_vertex_dot(tris, b, std::max(vert_sz * 0.75f, 4.0f), sel_border, dark_border, cam, vp_h, max_pull * 1.35f, avg_edge_px >= 8.0f);
                         }
                     }
                 }
-                // --- POLYGON MODE: vibrant amber fill + thick gold perimeter border ---
+                // --- POLYGON MODE: front-facing topology edges (matches Vertex mode in Solid Blender) + selected faces ---
                 else if (tool_pipe_.selection_mode == SelectionMode::Polygon) {
+                    if (mesh->edges.size() <= 30000) {
+                        std::array<float, 4> pw = {wire_col[0], wire_col[1], wire_col[2], 0.45f};
+                        mesh->edges.for_each([&](EdgeId eid, const Edge&) {
+                            if (auto pair = mesh->edge_vertices(eid)) {
+                                Vec3 a = world.transform_point3(mesh->vertices[pair->first].position);
+                                Vec3 b = world.transform_point3(mesh->vertices[pair->second].position);
+                                if (edge_is_front(eid, (a + b) * 0.5f)) {
+                                    lines.push_back(make_ov(a, pw));
+                                    lines.push_back(make_ov(b, pw));
+                                }
+                            }
+                        });
+                    }
                     for (FaceId fid : mesh_selection_.faces) {
                         auto verts = mesh->face_vertices(fid);
                         if (verts.size() < 3) continue;
@@ -3397,7 +3834,7 @@ private:
                         for (size_t i = 0; i < verts.size(); ++i) {
                             Vec3 a = world.transform_point3(mesh->vertices[verts[i]].position);
                             Vec3 b = world.transform_point3(mesh->vertices[verts[(i + 1) % verts.size()]].position);
-                            append_thick_line(tris, a, b, edge_w + 1.3f, sel_border, cam, vp_h, 0.005f);
+                            append_thick_line(tris, a, b, edge_w + 1.3f, sel_border, cam, vp_h, 0.0025f, max_pull * 1.25f);
                         }
                     }
                 }
@@ -3436,6 +3873,43 @@ private:
             append_thick_line(tris, q1, q2, 1.8f, pe, cam, vp_h, 0.002f);
             append_thick_line(tris, q2, q3, 1.8f, pe, cam, vp_h, 0.002f);
             append_thick_line(tris, q3, q0, 1.8f, pe, cam, vp_h, 0.002f);
+        }
+
+        // --- Optional C++ GPU-rendered gizmo, tool handle, marquee, axis tripod & bitmap HUD ---
+        if (gpu_overlays) {
+            PaneOverlayUiState ui = pane.overlay_ui;
+            if (ui.gizmo_mode.empty() || ui.gizmo_mode == "none") {
+                ui.gizmo_mode = transform_tool_to_str(transform_tool_);
+            }
+            if (active_tool_.active) {
+                ui.tool_has_handle = true;
+                ui.handle_origin = active_tool_.handle_origin;
+                ui.handle_axis = active_tool_.handle_normal;
+                ui.handle_distance = active_tool_.primary_key.empty() ? 0.0f : tparam(active_tool_.primary_key.c_str(), 0.25f);
+                if (ui.active_tool_param_label.empty()) ui.active_tool_param_label = active_tool_.primary_key;
+                if (ui.active_tool_param_value.empty()) ui.active_tool_param_value = active_tool_.readout;
+            }
+            GizmoFrame gf = compute_gizmo_frame(
+                scene_, selected_instances_, selected_instance_, mesh_selection_, tool_pipe_);
+            int vw = static_cast<int>(std::max(vp_w, 1.0f));
+            int vh = static_cast<int>(std::max(vp_h, 1.0f));
+            if (gf.visible && !active_tool_.active) {
+                append_gpu_transform_gizmo(tris, lines, cam, vw, vh, gf, ui);
+            }
+            if (ui.tool_has_handle) {
+                append_gpu_tool_handle(tris, lines, cam, vw, vh, ui);
+            }
+            std::string view_lbl;
+            switch (cam.view_type) {
+                case CameraViewType::Perspective: view_lbl = "PERSPECTIVE"; break;
+                case CameraViewType::Top: view_lbl = "TOP"; break;
+                case CameraViewType::Bottom: view_lbl = "BOTTOM"; break;
+                case CameraViewType::Front: view_lbl = "FRONT"; break;
+                case CameraViewType::Back: view_lbl = "BACK"; break;
+                case CameraViewType::Right: view_lbl = "RIGHT"; break;
+                case CameraViewType::Left: view_lbl = "LEFT"; break;
+            }
+            append_gpu_marquee_and_hud(tris, lines, cam, vw, vh, ui, view_lbl);
         }
 
         renderer_.set_selection_overlay(tris, lines);
@@ -3494,7 +3968,21 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("selected_item_id", &EngineSession::selected_item_id)
         .def("select_item", &EngineSession::select_item,
              py::arg("raw_id"), py::arg("additive") = false)
+        .def("clear_item_selection", &EngineSession::clear_item_selection)
+        .def("delete_item", &EngineSession::delete_item)
+        .def("delete_items", &EngineSession::delete_items)
+        .def("delete_selected_items", &EngineSession::delete_selected_items)
         .def("set_item_visible", &EngineSession::set_item_visible)
+        .def("set_item_render_enabled", &EngineSession::set_item_render_enabled)
+        .def("set_item_collection", &EngineSession::set_item_collection)
+        .def("list_collections", &EngineSession::list_collections)
+        .def("create_collection", &EngineSession::create_collection)
+        .def("set_collection_active", &EngineSession::set_collection_active)
+        .def("set_collection_visible", &EngineSession::set_collection_visible)
+        .def("set_collection_render_enabled", &EngineSession::set_collection_render_enabled)
+        .def("list_lights", &EngineSession::list_lights)
+        .def("set_light_visible", &EngineSession::set_light_visible)
+        .def("set_light_render_enabled", &EngineSession::set_light_render_enabled)
         .def("set_item_position", &EngineSession::set_item_position)
         .def("set_item_rotation", &EngineSession::set_item_rotation)
         .def("set_item_scale", &EngineSession::set_item_scale)
@@ -3527,6 +4015,8 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("get_viewport_bg", &EngineSession::get_viewport_bg)
         .def("set_global_display_settings", &EngineSession::set_global_display_settings)
         .def("get_global_display_settings", &EngineSession::get_global_display_settings)
+        .def("set_global_lighting_settings", &EngineSession::set_global_lighting_settings)
+        .def("get_global_lighting_settings", &EngineSession::get_global_lighting_settings)
         .def("set_pane_settings", &EngineSession::set_pane_settings)
         .def("get_pane_settings", &EngineSession::get_pane_settings)
         .def("reset_pane_settings", &EngineSession::reset_pane_settings)
@@ -3606,7 +4096,7 @@ PYBIND11_MODULE(_matcad_core, m) {
              py::arg("op_name"), py::arg("params") = py::dict())
         .def("toggle_subd_preview", &EngineSession::toggle_subd_preview,
              py::arg("level") = 2)
-        // Legacy Nudge + Unified Undo/Redo + I/O + Render
+        // Legacy Nudge + Unified Undo/Redo + I/O + Render + Native Swapchain
         .def("nudge_selection", &EngineSession::nudge_selection)
         .def("undo", &EngineSession::undo)
         .def("redo", &EngineSession::redo)
@@ -3616,7 +4106,13 @@ PYBIND11_MODULE(_matcad_core, m) {
         .def("enqueue_export_selected", &EngineSession::enqueue_export_selected)
         .def("pending_io_count", &EngineSession::pending_io_count)
         .def("poll_io_events", &EngineSession::poll_io_events)
+        .def("attach_pane_native_surface", &EngineSession::attach_pane_native_surface)
+        .def("detach_pane_native_surface", &EngineSession::detach_pane_native_surface)
+        .def("has_pane_native_surface", &EngineSession::has_pane_native_surface)
+        .def("set_pane_overlay_ui_state", &EngineSession::set_pane_overlay_ui_state)
+        .def("render_pane_native", &EngineSession::render_pane_native)
         .def("render_frame", &EngineSession::render_frame)
-        .def("render_pane", &EngineSession::render_pane)
+        .def("render_pane", &EngineSession::render_pane,
+             py::arg("pane_id"), py::arg("width"), py::arg("height"), py::arg("gpu_overlays") = false)
         .def("save_screenshot_ppm", &EngineSession::save_screenshot_ppm);
 }

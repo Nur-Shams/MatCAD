@@ -177,7 +177,19 @@ struct MeshSnapshotDelta {
     bool undo(Scene& scene) const;
 };
 
-using UndoEntry = std::variant<VertexMoveDelta, InstanceTransformDelta, MeshSnapshotDelta>;
+struct DeletedInstanceEntry {
+    InstanceId id{};
+    SceneInstance instance{};
+};
+
+struct InstanceDeleteDelta {
+    mutable std::vector<DeletedInstanceEntry> entries;
+
+    bool apply(Scene& scene) const;
+    bool undo(Scene& scene) const;
+};
+
+using UndoEntry = std::variant<VertexMoveDelta, InstanceTransformDelta, MeshSnapshotDelta, InstanceDeleteDelta>;
 
 std::optional<VertexMoveDelta> translate_selection(
     HalfEdgeMesh& mesh,
@@ -258,6 +270,7 @@ public:
     void push_applied(VertexMoveDelta delta);
     void push_instance_transform(InstanceTransformDelta delta);
     void push_mesh_snapshot(MeshId mesh_id, HalfEdgeMesh before_mesh, HalfEdgeMesh after_mesh);
+    void push_instance_delete(InstanceDeleteDelta delta);
 
     bool undo(HalfEdgeMesh& mesh);
     bool redo(HalfEdgeMesh& mesh);

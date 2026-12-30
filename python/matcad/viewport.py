@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -18,6 +20,7 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
     QWheelEvent,
+    QWindow,
 )
 from PySide6.QtWidgets import QButtonGroup, QComboBox, QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
 
@@ -25,6 +28,38 @@ from .icons import get_icon
 
 
 SUPPORTED_DROP_EXTS = {".obj", ".stl", ".gltf", ".glb"}
+
+
+class _NativeSwapchainWindow(QWindow):
+    """Direct HWND child window for zero-readback Vulkan VkSurfaceKHR / DXGI swapchain presentation."""
+
+    def __init__(self, host: "ViewportWidget") -> None:
+        super().__init__()
+        self._host = host
+        self.setFlags(Qt.WindowType.FramelessWindowHint)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._host.mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._host.mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._host.mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        self._host.wheelEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        self._host.keyPressEvent(event)
+
+    def exposeEvent(self, _event) -> None:
+        if self.isExposed():
+            self._host.request_render()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._host.request_render()
 
 VIEW_OPTIONS: list[tuple[str, str]] = [
     ("Perspective", "perspective"),
@@ -70,6 +105,7 @@ class ViewportWidget(QWidget):
     tool_params_updated = Signal(dict)
     tool_commit_requested = Signal()
     tool_cancel_requested = Signal()
+    delete_requested = Signal()
     files_dropped = Signal(list)
     log_message = Signal(str)
     activated = Signal(int)
@@ -106,6 +142,9 @@ class ViewportWidget(QWidget):
         self._orbit_sens: float = 1.0
         self._zoom_sens: float = 1.0
         self._compact_hud: bool = False
+        self._native_swapchain_enabled: bool = False
+        self._native_window: _NativeSwapchainWindow | None = None
+        self._native_container: QWidget | None = None
 
         self._frame_timer = QTimer(self)
         self._frame_timer.setInterval(8)  # 120Hz capable when dirty; 0% CPU when idle
@@ -132,16 +171,94 @@ class ViewportWidget(QWidget):
         self._active_tool_label = label
         self.update()
 
+    def _teardown_native_surface(self) -> None:
+        if hasattr(self._session, "detach_pane_native_surface"):
+            self._session.detach_pane_native_surface(self._pane_id)
+        if self._native_container is not None:
+            self._native_container.hide()
+            self._native_container.deleteLater()
+            self._native_container = None
+        self._native_window = None
+
+    def set_native_swapchain_enabled(self, enabled: bool) -> None:
+        self._native_swapchain_enabled = bool(enabled)
+        can_native = (
+            self._native_swapchain_enabled
+            and sys.platform == "win32"
+            and QGuiApplication.platformName() == "windows"
+            and hasattr(self._session, "attach_pane_native_surface")
+        )
+        if not can_native:
+            if self._native_container is not None:
+                self._teardown_native_surface()
+            return
+        if self._native_container is not None and self._session.has_pane_native_surface(self._pane_id):
+            return
+        self._teardown_native_surface()
+        try:
+            win = _NativeSwapchainWindow(self)
+            container = QWidget.createWindowContainer(win, self)
+            container.setGeometry(self.rect())
+            container.show()
+            dpr = max(float(self.devicePixelRatioF()), 1.0)
+            w = max(int(self.width() * dpr), 64)
+            h = max(int(self.height() * dpr), 64)
+            if self._session.attach_pane_native_surface(self._pane_id, int(win.winId()), w, h):
+                self._native_window = win
+                self._native_container = container
+                self._dirty = True
+            else:
+                container.deleteLater()
+        except Exception:
+            self._teardown_native_surface()
+
+    def closeEvent(self, event) -> None:
+        self._teardown_native_surface()
+        super().closeEvent(event)
+
     def request_render(self) -> None:
         self._dirty = True
 
     def render_now(self) -> dict[str, Any]:
-        """Renders this viewport pane via zero-copy C++ memoryview and blits into QImage."""
+        """Renders via direct Win32 HWND swapchain when active, else zero-copy C++ memoryview -> QImage."""
         dpr = max(float(self.devicePixelRatioF()), 1.0)
         w = max(int(self.width() * dpr), 64)
         h = max(int(self.height() * dpr), 64)
 
         t0 = time.perf_counter()
+        use_native = (
+            self._native_container is not None
+            and hasattr(self._session, "has_pane_native_surface")
+            and self._session.has_pane_native_surface(self._pane_id)
+        )
+        if use_native:
+            sel = self._session.selection_counts()
+            stats_line = f"{self._smoothed_fps:.0f} FPS | {self._last_stats.get('triangles', 0):,} TRIS | {sel.get('items', 0)} ITEMS"
+            self._session.set_pane_overlay_ui_state(self._pane_id, {
+                "gizmo_mode": self._session.get_transform_tool(),
+                "hovered_gizmo_axis": self._hovered_gizmo_axis or "",
+                "active_gizmo_axis": self._active_gizmo_axis or "",
+                "active_handle_part": self._active_tool_handle or self._hovered_tool_handle or "",
+                "marquee_active": bool(self._marquee_active),
+                "marquee_x0": float(self._marquee_start.x() * dpr),
+                "marquee_y0": float(self._marquee_start.y() * dpr),
+                "marquee_x1": float(self._marquee_cur.x() * dpr),
+                "marquee_y1": float(self._marquee_cur.y() * dpr),
+                "show_hud": not self._compact_hud,
+                "hud_mode_label": f"{self._session.get_selection_mode().upper()} | {self._active_tool_label}",
+                "hud_stats_text": stats_line,
+                "hud_backend_label": self._session.backend_info().get("backend_name", "GPU").upper(),
+            })
+            stats = self._session.render_pane_native(self._pane_id, w, h)
+            dt = max(time.perf_counter() - t0, 1e-4)
+            inst_fps = min(1.0 / dt, 999.0)
+            self._smoothed_fps = self._smoothed_fps * 0.85 + inst_fps * 0.15
+            stats["fps"] = self._smoothed_fps
+            self._last_stats = stats
+            self._dirty = False
+            self.stats_updated.emit(stats)
+            return stats
+
         rgba_mv, rw, rh, stats = self._session.render_pane(self._pane_id, w, h)
         dt = max(time.perf_counter() - t0, 1e-4)
         inst_fps = min(1.0 / dt, 999.0)
@@ -162,6 +279,8 @@ class ViewportWidget(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if self._native_container is not None:
+            self._native_container.setGeometry(self.rect())
         self._dirty = True
 
     def _screen_to_ndc(self, pos: QPointF) -> tuple[float, float, float]:
@@ -289,6 +408,10 @@ class ViewportWidget(QWidget):
                 self.tool_cancel_requested.emit()
                 event.accept()
                 return
+        if key == Qt.Key.Key_Delete:
+            self.delete_requested.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:

@@ -69,9 +69,12 @@ Mat4 OrbitCamera::projection_matrix(float aspect) const {
     if (orthographic) {
         float half_h = std::max(distance * std::tan(fov_y * 0.5f), 0.05f);
         float half_w = half_h * a;
-        return Mat4::ortho_rh_zo(-half_w, half_w, -half_h, half_h, -far_plane * 0.5f, far_plane);
+        float eff_far = std::max(far_plane, distance * 20.0f);
+        return Mat4::ortho_rh_zo(-half_w, half_w, -half_h, half_h, -eff_far * 0.5f, eff_far);
     }
-    return Mat4::perspective_rh_zo(fov_y, a, near_plane, far_plane);
+    float eff_near = std::clamp(distance * 0.006f, std::max(near_plane, 0.005f), 2.0f);
+    float eff_far = std::max(far_plane, distance * 20.0f);
+    return Mat4::perspective_rh_zo(fov_y, a, eff_near, eff_far);
 }
 
 Mat4 OrbitCamera::projection_matrix_vk(float aspect) const {
@@ -79,9 +82,12 @@ Mat4 OrbitCamera::projection_matrix_vk(float aspect) const {
     if (orthographic) {
         float half_h = std::max(distance * std::tan(fov_y * 0.5f), 0.05f);
         float half_w = half_h * a;
-        return Mat4::ortho_rh_vk(-half_w, half_w, -half_h, half_h, -far_plane * 0.5f, far_plane);
+        float eff_far = std::max(far_plane, distance * 20.0f);
+        return Mat4::ortho_rh_vk(-half_w, half_w, -half_h, half_h, -eff_far * 0.5f, eff_far);
     }
-    return Mat4::perspective_rh_vk(fov_y, a, near_plane, far_plane);
+    float eff_near = std::clamp(distance * 0.006f, std::max(near_plane, 0.005f), 2.0f);
+    float eff_far = std::max(far_plane, distance * 20.0f);
+    return Mat4::perspective_rh_vk(fov_y, a, eff_near, eff_far);
 }
 
 Mat4 OrbitCamera::view_proj(float aspect) const {
@@ -300,11 +306,58 @@ void Scene::insert_default_light() {
         "Key Light",
         LightKind::Directional,
         Transform::identity(),
-        {1.0f, 0.98f, 0.94f},
-        3.2f,
+        {1.0f, 0.99f, 0.97f},
+        1.85f,
         0.6f,
         true,
+        1,
+        true,
+        true,
     });
+}
+
+SceneCollection* Scene::find_collection(uint32_t id) {
+    for (auto& c : collections) {
+        if (c.id == id) return &c;
+    }
+    return nullptr;
+}
+
+const SceneCollection* Scene::find_collection(uint32_t id) const {
+    for (const auto& c : collections) {
+        if (c.id == id) return &c;
+    }
+    return nullptr;
+}
+
+uint32_t Scene::add_collection(const std::string& name) {
+    uint32_t id = next_collection_id++;
+    collections.push_back(SceneCollection{id, name.empty() ? ("Collection " + std::to_string(id)) : name, true, true, true});
+    return id;
+}
+
+bool Scene::is_instance_viewport_visible(const SceneInstance& inst) const {
+    if (!inst.visible) return false;
+    if (const SceneCollection* col = find_collection(inst.collection_id)) {
+        return col->active && col->visible;
+    }
+    return true;
+}
+
+bool Scene::is_instance_render_visible(const SceneInstance& inst) const {
+    if (!inst.render_enabled) return false;
+    if (const SceneCollection* col = find_collection(inst.collection_id)) {
+        return col->active && col->render_enabled;
+    }
+    return true;
+}
+
+bool Scene::is_light_viewport_visible(const SceneLight& light) const {
+    if (!light.visible) return false;
+    if (const SceneCollection* col = find_collection(light.collection_id)) {
+        return col->active && col->visible;
+    }
+    return true;
 }
 
 InstanceId Scene::add_imported_mesh(const std::string& name, HalfEdgeMesh mesh) {
@@ -319,7 +372,8 @@ InstanceId Scene::add_primitive(const std::string& name, HalfEdgeMesh mesh,
                                 const PbrMaterial& mat, const Transform& xform) {
     MaterialId mat_id = materials.insert(mat);
     MeshId mesh_id = meshes.insert(std::move(mesh));
-    return instances.insert(SceneInstance{name, mesh_id, mat_id, xform, true});
+    uint32_t cid = find_collection(active_collection_id) ? active_collection_id : (collections.empty() ? 1u : collections.front().id);
+    return instances.insert(SceneInstance{name, mesh_id, mat_id, xform, true, cid, true});
 }
 
 std::pair<Tlas, std::vector<InstanceId>> Scene::build_tlas() const {
@@ -335,7 +389,7 @@ std::pair<Tlas, std::vector<InstanceId>> Scene::build_tlas() const {
     id_map.reserve(instances.size());
 
     instances.for_each([&](InstanceId inst_id, const SceneInstance& inst) {
-        if (!inst.visible) return;
+        if (!is_instance_viewport_visible(inst)) return;
         auto it = mesh_bounds.find(inst.mesh);
         if (it == mesh_bounds.end()) return;
         uint32_t item_id = static_cast<uint32_t>(id_map.size());
@@ -354,7 +408,7 @@ Aabb Scene::visible_bounds() const {
     });
     Aabb out = Aabb::empty();
     instances.for_each([&](InstanceId, const SceneInstance& inst) {
-        if (!inst.visible) return;
+        if (!is_instance_viewport_visible(inst)) return;
         if (auto it = mesh_bounds.find(inst.mesh); it != mesh_bounds.end()) {
             out = out.united(it->second.transform(inst.transform.to_matrix()));
         }
@@ -370,7 +424,7 @@ size_t Scene::total_visible_triangles() const {
     });
     size_t total = 0;
     instances.for_each([&](InstanceId, const SceneInstance& inst) {
-        if (!inst.visible) return;
+        if (!is_instance_viewport_visible(inst)) return;
         if (auto it = mesh_tris.find(inst.mesh); it != mesh_tris.end()) {
             total += it->second;
         }

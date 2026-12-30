@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to create or update"
         required: true
-        default: "v0.3.1"
+        default: "v0.4.0"
         type: string
 
 permissions:
@@ -99,16 +99,17 @@ jobs:
             TAG_NAME="${INPUT_TAG}"
           fi
           NOTES=$(printf '%s\n' \
-            "MatCAD ${TAG_NAME} — Blender-Style Solid Viewport Shader, Interactive 3D Tool Handles, Maximized Viewport UI & Grid Polish (Windows .exe)." \
+            "MatCAD ${TAG_NAME} — Multithreaded C++20 Core, Native Windows Swapchain, Blender-Style Outliner with Confirmed Item Deletion & Viewport Lighting Settings (Windows .exe)." \
             "" \
             "### Download" \
             "- **MatCAD.exe** — Standalone Windows x86_64 executable (Qt 6.10.3 + C++20 + Vulkan 1.3 primary & DirectX 12 option; no Python install required)" \
             "" \
             "### Highlights in ${TAG_NAME}" \
-            "- **Solid (Blender) Viewport Style:** New camera-attached matte studio Solid shader with crisp near-black sharp/creased/boundary polygon edges (cubes & cylinder caps get razor-sharp dark edges while smooth curved surfaces stay clean) and tightened depth bias." \
-            "- **Maximized Viewport & Frameless Chrome:** Single-row 26px top menu bar with centered workspace tabs (\`Model..Layout\`) and top-right Min/Max/Close icons, exact-matched 26px modes toolbar with 14px monochrome icons, Blender-style 30px vertical tool icon rail, icon-only \`Grid\`/\`Fit\`/split/settings viewport buttons, compact side docks, and Command History / Python Console hidden by default." \
-            "- **Calm Sky-Blue Palette & Grid Hierarchy:** All UI icons converted to monochrome grayscale with subtle sky-blue active accents (zero orange), linearized sky-blue selection highlights, and 3-tier grid hierarchy (Red X / Green Z primary axes > faded secondary square boundaries > subtle minor lines)." \
-            "- **Interactive 3D Tool Handles & Dedicated Layouts:** Live draggable 3D handles with Enter=OK / Esc=Cancel for modeling tools, per-viewport Display/FXAA/Color/Grid override dialog, strict Vertex-only picking, and dedicated UV Editor, Animate Timeline, Paint, and Render layout panels.")
+            "- **Performance Upgrade:** Persistent C++20 ThreadPool parallelizing BVH builds, triangulation/dirty normals, deformers, Catmull-Clark Sub-D, and frustum culling — plus direct native Windows \`HWND\` swapchain presentation (\`VkSurfaceKHR\` / \`IDXGISwapChain3\`) with C++ GPU-rendered gizmos, tool handles, axis tripod, marquee, and HUD (with automatic readback fallback)." \
+            "- **Blender-Style Scene Collection Outliner & Confirmed Item Deletion:** 4-column \`Scene Collection\` -> \`Collection\` tree with active checkbox, viewport eye, and render camera toggles, item/camera/light icons, \`+ Col\` button, \`-\` delete button at the left of the Items toolbar, \`Delete\` key support (guarded against text/numeric inputs and non-Item viewport modes), confirmation dialog, and full \`Ctrl+Z\` / \`Ctrl+Shift+Z\` Undo/Redo." \
+            "- **Selection Box & Empty-Space Deselect:** Per-viewport and global selection box toggle/color; clicking empty space in Item mode clears the 3D box, Fresnel highlight, and gizmo while keeping a faded slate-blue row highlight in the Outliner." \
+            "- **Solid Shader Polygon Edges & Edge Zoom-Out Fix:** Solid (Blender) shader displays clean front-facing topology edges in Polygon mode matching Vertex mode; tightened depth bias, adaptive near-plane, front-face culling, and zoom-out attenuation stop back-edge bleed-through and black silhouette collapse." \
+            "- **Viewport & Global Lighting Controls + Larger Tool Rail Icons:** Balanced non-shiny defaults with 4 lighting presets, per-viewport overrides for key/ambient/specular/AO/azimuth/elevation, and enlarged 18x18 left tool rail icons (\`Basic\`, \`Mesh Edit\`, \`Vertex\`, \`Edge\`, \`Polygon\`, \`Duplicate\`, \`Deform\`, \`Sculpt\`, \`UV\`, \`Snaps\`).")
 
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/MatCAD.exe --repo "${GITHUB_REPOSITORY}" --clobber

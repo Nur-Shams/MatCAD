@@ -1,4 +1,5 @@
 #include "matcad/mesh.hpp"
+#include "matcad/thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -80,28 +81,64 @@ DirtyChunkUpdate RenderMeshData::update_dirty_chunks(const HalfEdgeMesh& mesh) {
         affected_verts.insert(corner_vertices[i2]);
     }
 
-    for (VertexId vid : affected_verts) {
-        if (vid.index >= vertex_to_corners.size() || vid.index >= vertex_to_triangles.size()) continue;
-        const auto& corners = vertex_to_corners[vid.index];
-        const auto& inc_tris = vertex_to_triangles[vid.index];
-        for (uint32_t c_idx : corners) {
-            uint32_t owner_ti = corner_to_triangle[c_idx];
-            Vec3 fn_unit = (owner_ti < triangle_normals.size()) ? triangle_normals[owner_ti] : Vec3::unit_y();
-            Vec3 out_n = Vec3::unit_y();
-            if (fn_unit.length_squared() > 0.5f) {
-                Vec3 sum = Vec3::zero();
-                for (uint32_t ti : inc_tris) {
-                    if (ti < triangle_normals.size()) {
-                        Vec3 other = triangle_normals[ti];
-                        if (other.length_squared() > 0.5f && fn_unit.dot(other) >= kSmoothCosThreshold) {
-                            sum += other;
+    if (affected_verts.size() >= 256) {
+        std::vector<VertexId> aff_vec(affected_verts.begin(), affected_verts.end());
+        ThreadPool::global().parallel_for(aff_vec.size(), 128, [&](size_t begin, size_t end) {
+            for (size_t vi = begin; vi < end; ++vi) {
+                VertexId vid = aff_vec[vi];
+                if (vid.index >= vertex_to_corners.size() || vid.index >= vertex_to_triangles.size()) continue;
+                const auto& corners = vertex_to_corners[vid.index];
+                const auto& inc_tris = vertex_to_triangles[vid.index];
+                for (uint32_t c_idx : corners) {
+                    uint32_t owner_ti = corner_to_triangle[c_idx];
+                    Vec3 fn_unit = (owner_ti < triangle_normals.size()) ? triangle_normals[owner_ti] : Vec3::unit_y();
+                    Vec3 out_n = Vec3::unit_y();
+                    if (fn_unit.length_squared() > 0.5f) {
+                        Vec3 sum = Vec3::zero();
+                        for (uint32_t ti : inc_tris) {
+                            if (ti < triangle_normals.size()) {
+                                Vec3 other = triangle_normals[ti];
+                                if (other.length_squared() > 0.5f && fn_unit.dot(other) >= kSmoothCosThreshold) {
+                                    sum += other;
+                                }
+                            }
+                        }
+                        out_n = (sum.length_squared() > 1.0e-12f) ? sum.normalized() : fn_unit;
+                    }
+                    normals[c_idx] = out_n.to_array();
+                }
+            }
+        });
+        for (VertexId vid : aff_vec) {
+            if (vid.index >= vertex_to_corners.size()) continue;
+            for (uint32_t c_idx : vertex_to_corners[vid.index]) {
+                dirty_v_chunks.insert(c_idx / kDirtyChunkSize);
+            }
+        }
+    } else {
+        for (VertexId vid : affected_verts) {
+            if (vid.index >= vertex_to_corners.size() || vid.index >= vertex_to_triangles.size()) continue;
+            const auto& corners = vertex_to_corners[vid.index];
+            const auto& inc_tris = vertex_to_triangles[vid.index];
+            for (uint32_t c_idx : corners) {
+                uint32_t owner_ti = corner_to_triangle[c_idx];
+                Vec3 fn_unit = (owner_ti < triangle_normals.size()) ? triangle_normals[owner_ti] : Vec3::unit_y();
+                Vec3 out_n = Vec3::unit_y();
+                if (fn_unit.length_squared() > 0.5f) {
+                    Vec3 sum = Vec3::zero();
+                    for (uint32_t ti : inc_tris) {
+                        if (ti < triangle_normals.size()) {
+                            Vec3 other = triangle_normals[ti];
+                            if (other.length_squared() > 0.5f && fn_unit.dot(other) >= kSmoothCosThreshold) {
+                                sum += other;
+                            }
                         }
                     }
+                    out_n = (sum.length_squared() > 1.0e-12f) ? sum.normalized() : fn_unit;
                 }
-                out_n = (sum.length_squared() > 1.0e-12f) ? sum.normalized() : fn_unit;
+                normals[c_idx] = out_n.to_array();
+                dirty_v_chunks.insert(c_idx / kDirtyChunkSize);
             }
-            normals[c_idx] = out_n.to_array();
-            dirty_v_chunks.insert(c_idx / kDirtyChunkSize);
         }
     }
 
@@ -152,24 +189,26 @@ void RenderMeshData::update_positions_in_place(const HalfEdgeMesh& mesh) {
         }
     }
 
-    for (size_t ti = 0; ti < tri_count; ++ti) {
-        Vec3 fn_unit = triangle_normals[ti];
-        for (size_t k = 0; k < 3; ++k) {
-            uint32_t idx = indices[ti * 3 + k];
-            uint32_t v_idx = corner_vertices[idx].index;
-            Vec3 out_n = Vec3::unit_y();
-            if (fn_unit.length_squared() > 0.5f) {
-                Vec3 sum = Vec3::zero();
-                if (v_idx < incident.size()) {
-                    for (const Vec3& other : incident[v_idx]) {
-                        if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
+    ThreadPool::global().parallel_for(tri_count, 1024, [&](size_t begin, size_t end) {
+        for (size_t ti = begin; ti < end; ++ti) {
+            Vec3 fn_unit = triangle_normals[ti];
+            for (size_t k = 0; k < 3; ++k) {
+                uint32_t idx = indices[ti * 3 + k];
+                uint32_t v_idx = corner_vertices[idx].index;
+                Vec3 out_n = Vec3::unit_y();
+                if (fn_unit.length_squared() > 0.5f) {
+                    Vec3 sum = Vec3::zero();
+                    if (v_idx < incident.size()) {
+                        for (const Vec3& other : incident[v_idx]) {
+                            if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
+                        }
                     }
+                    out_n = (sum.length_squared() > 1.0e-12f) ? sum.normalized() : fn_unit;
                 }
-                out_n = (sum.length_squared() > 1.0e-12f) ? sum.normalized() : fn_unit;
+                normals[idx] = out_n.to_array();
             }
-            normals[idx] = out_n.to_array();
         }
-    }
+    });
 }
 
 void HalfEdgeMesh::clear_dirty() {
@@ -526,20 +565,22 @@ RenderMeshData HalfEdgeMesh::triangulate() const {
     });
 
     size_t tri_count = data.indices.size() / 3;
-    for (size_t ti = 0; ti < tri_count; ++ti) {
-        Vec3 fn_unit = face_normals[data.triangle_faces[ti].index];
-        for (size_t k = 0; k < 3; ++k) {
-            uint32_t idx = data.indices[ti * 3 + k];
-            const auto& list = vertex_face_normals[data.corner_vertices[idx].index];
-            Vec3 sum = Vec3::zero();
-            for (const Vec3& other : list) {
-                if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
-            }
-            if (sum.length_squared() > 1.0e-12f) {
-                data.normals[idx] = sum.normalized().to_array();
+    ThreadPool::global().parallel_for(tri_count, 1024, [&](size_t begin, size_t end) {
+        for (size_t ti = begin; ti < end; ++ti) {
+            Vec3 fn_unit = face_normals[data.triangle_faces[ti].index];
+            for (size_t k = 0; k < 3; ++k) {
+                uint32_t idx = data.indices[ti * 3 + k];
+                const auto& list = vertex_face_normals[data.corner_vertices[idx].index];
+                Vec3 sum = Vec3::zero();
+                for (const Vec3& other : list) {
+                    if (fn_unit.dot(other) >= kSmoothCosThreshold) sum += other;
+                }
+                if (sum.length_squared() > 1.0e-12f) {
+                    data.normals[idx] = sum.normalized().to_array();
+                }
             }
         }
-    }
+    });
 
     std::vector<std::pair<VertexId, VertexId>> sharp_edges;
     std::vector<std::pair<VertexId, VertexId>> smooth_edges;

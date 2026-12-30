@@ -37,6 +37,20 @@ public:
 
     /// Returns pointer to tightly packed RGBA8 framebuffer (`width * height * 4` bytes) from the last render.
     virtual const uint8_t* readback_rgba() const = 0;
+
+    /// Direct native window swapchain presentation (HWND on Windows). Eliminates CPU/PCIe readback.
+    virtual bool attach_native_surface(int /*pane_id*/, uint64_t /*native_handle*/, uint32_t /*w*/, uint32_t /*h*/) {
+        return false;
+    }
+    virtual void detach_native_surface(int /*pane_id*/) {}
+    virtual bool has_native_surface(int /*pane_id*/) const { return false; }
+    virtual RenderStats render_scene_to_surface(
+        int /*pane_id*/,
+        const Scene& scene,
+        std::optional<InstanceId> selected_instance,
+        const RenderGraphConfig& cfg) {
+        return render_scene(scene, selected_instance, cfg);
+    }
 };
 
 } // namespace matcad

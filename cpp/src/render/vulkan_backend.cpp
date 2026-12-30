@@ -1,5 +1,15 @@
 #include "matcad/vulkan_backend.hpp"
+#include "matcad/thread_pool.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -172,6 +182,26 @@ struct VulkanBackend::Impl {
     uint32_t pending_dirty_chunks = 0;
     uint64_t pending_dirty_bytes = 0;
 
+#ifdef _WIN32
+    struct PaneSwapchain {
+        HWND hwnd = nullptr;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+        VkExtent2D extent{0, 0};
+        std::vector<VkImage> images;
+        std::vector<VkImageView> views;
+        std::vector<VkFramebuffer> framebuffers;
+        VkRenderPass render_pass = VK_NULL_HANDLE;
+        VkPipeline tonemap_pipe = VK_NULL_HANDLE;
+        VkSemaphore img_avail_sem = VK_NULL_HANDLE;
+        VkSemaphore render_done_sem = VK_NULL_HANDLE;
+    };
+    bool wsi_enabled = false;
+    bool swapchain_ext_enabled = false;
+    std::unordered_map<int, PaneSwapchain> pane_swapchains;
+#endif
+
     Impl(uint32_t w, uint32_t h, const std::filesystem::path& sdir)
         : width(std::max(w, 1u)), height(std::max(h, 1u)), shader_dir(sdir) {
         init_vulkan();
@@ -184,6 +214,12 @@ struct VulkanBackend::Impl {
     ~Impl() {
         if (device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device);
+#ifdef _WIN32
+            std::vector<int> sc_ids;
+            sc_ids.reserve(pane_swapchains.size());
+            for (const auto& [pid, _] : pane_swapchains) sc_ids.push_back(pid);
+            for (int pid : sc_ids) detach_native_surface(pid);
+#endif
             pending_copies.clear();
             clear_scene_cache();
             staging_buf.destroy(device);
@@ -319,6 +355,28 @@ struct VulkanBackend::Impl {
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
+#ifdef _WIN32
+        std::vector<const char*> inst_exts;
+        {
+            uint32_t ext_cnt = 0;
+            vkEnumerateInstanceExtensionProperties(nullptr, &ext_cnt, nullptr);
+            std::vector<VkExtensionProperties> avail(ext_cnt);
+            vkEnumerateInstanceExtensionProperties(nullptr, &ext_cnt, avail.data());
+            auto has_ext = [&](const char* name) {
+                for (const auto& e : avail) {
+                    if (std::strcmp(e.extensionName, name) == 0) return true;
+                }
+                return false;
+            };
+            if (has_ext(VK_KHR_SURFACE_EXTENSION_NAME) && has_ext(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+                inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+                inst_exts.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+                wsi_enabled = true;
+            }
+        }
+        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+        ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+#endif
         vk_check(vkCreateInstance(&ici, nullptr, &instance), "vkCreateInstance");
 
         uint32_t count = 0;
@@ -390,6 +448,24 @@ struct VulkanBackend::Impl {
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+#ifdef _WIN32
+        std::vector<const char*> dev_exts;
+        if (wsi_enabled) {
+            uint32_t ext_cnt = 0;
+            vkEnumerateDeviceExtensionProperties(phys_device, nullptr, &ext_cnt, nullptr);
+            std::vector<VkExtensionProperties> avail(ext_cnt);
+            vkEnumerateDeviceExtensionProperties(phys_device, nullptr, &ext_cnt, avail.data());
+            for (const auto& e : avail) {
+                if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                    dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+                    swapchain_ext_enabled = true;
+                    break;
+                }
+            }
+        }
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+#endif
         vk_check(vkCreateDevice(phys_device, &dci, nullptr, &device), "vkCreateDevice");
 
         vkGetDeviceQueue(device, queue_family, 0, &queue);
@@ -1279,9 +1355,294 @@ struct VulkanBackend::Impl {
         }
     }
 
+#ifdef _WIN32
+    void destroy_swapchain_views_and_fbs(PaneSwapchain& sc) {
+        for (auto fb : sc.framebuffers) {
+            if (fb) vkDestroyFramebuffer(device, fb, nullptr);
+        }
+        sc.framebuffers.clear();
+        for (auto v : sc.views) {
+            if (v) vkDestroyImageView(device, v, nullptr);
+        }
+        sc.views.clear();
+        sc.images.clear();
+    }
+
+    bool create_swapchain_pass_and_pipe(PaneSwapchain& sc) {
+        if (sc.tonemap_pipe) { vkDestroyPipeline(device, sc.tonemap_pipe, nullptr); sc.tonemap_pipe = VK_NULL_HANDLE; }
+        if (sc.render_pass) { vkDestroyRenderPass(device, sc.render_pass, nullptr); sc.render_pass = VK_NULL_HANDLE; }
+
+        VkAttachmentDescription att{};
+        att.format = sc.format;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+
+        VkSubpassDependency dep{};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (vkCreateRenderPass(device, &rpci, nullptr, &sc.render_pass) != VK_SUCCESS) return false;
+
+        VkShaderModule vs = create_shader("tonemap.vert.spv");
+        VkShaderModule fs = create_shader("tonemap.frag.spv");
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo iasm{};
+        iasm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        iasm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rast{};
+        rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rast.polygonMode = VK_POLYGON_MODE_FILL;
+        rast.cullMode = VK_CULL_MODE_NONE;
+        rast.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo no_ds{};
+        no_ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cba;
+        VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.dynamicStateCount = 2;
+        dyn.pDynamicStates = dyn_states;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &iasm;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rast;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &no_ds;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &dyn;
+        gpci.layout = tonemap_pipe_layout;
+        gpci.renderPass = sc.render_pass;
+        VkResult r = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &sc.tonemap_pipe);
+        vkDestroyShaderModule(device, vs, nullptr);
+        vkDestroyShaderModule(device, fs, nullptr);
+        return r == VK_SUCCESS;
+    }
+
+    bool recreate_swapchain(PaneSwapchain& sc, uint32_t w, uint32_t h) {
+        if (!sc.surface) return false;
+        vkDeviceWaitIdle(device);
+        VkSurfaceCapabilitiesKHR caps{};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_device, sc.surface, &caps) != VK_SUCCESS) return false;
+        uint32_t fmt_cnt = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(phys_device, sc.surface, &fmt_cnt, nullptr);
+        if (fmt_cnt == 0) return false;
+        std::vector<VkSurfaceFormatKHR> fmts(fmt_cnt);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(phys_device, sc.surface, &fmt_cnt, fmts.data());
+        VkSurfaceFormatKHR chosen = fmts[0];
+        for (const auto& f : fmts) {
+            if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) {
+                chosen = f;
+                break;
+            }
+        }
+        VkExtent2D ext{std::max(w, 1u), std::max(h, 1u)};
+        if (caps.currentExtent.width != UINT32_MAX) {
+            ext = caps.currentExtent;
+        } else {
+            ext.width = std::clamp(ext.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+            ext.height = std::clamp(ext.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+        if (ext.width == 0 || ext.height == 0) return false;
+
+        uint32_t img_cnt = std::max(caps.minImageCount, 2u);
+        if (caps.maxImageCount > 0) img_cnt = std::min(img_cnt, caps.maxImageCount);
+
+        bool need_pass = (sc.render_pass == VK_NULL_HANDLE || sc.format != chosen.format);
+        sc.format = chosen.format;
+        sc.extent = ext;
+        if (need_pass && !create_swapchain_pass_and_pipe(sc)) return false;
+
+        VkSwapchainKHR old_sc = sc.swapchain;
+        destroy_swapchain_views_and_fbs(sc);
+
+        VkSwapchainCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        sci.surface = sc.surface;
+        sci.minImageCount = img_cnt;
+        sci.imageFormat = chosen.format;
+        sci.imageColorSpace = chosen.colorSpace;
+        sci.imageExtent = ext;
+        sci.imageArrayLayers = 1;
+        sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sci.preTransform = caps.currentTransform;
+        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        sci.clipped = VK_TRUE;
+        sci.oldSwapchain = old_sc;
+
+        VkSwapchainKHR new_sc = VK_NULL_HANDLE;
+        VkResult r = vkCreateSwapchainKHR(device, &sci, nullptr, &new_sc);
+        if (old_sc) vkDestroySwapchainKHR(device, old_sc, nullptr);
+        if (r != VK_SUCCESS) { sc.swapchain = VK_NULL_HANDLE; return false; }
+        sc.swapchain = new_sc;
+
+        uint32_t real_cnt = 0;
+        vkGetSwapchainImagesKHR(device, sc.swapchain, &real_cnt, nullptr);
+        sc.images.resize(real_cnt);
+        vkGetSwapchainImagesKHR(device, sc.swapchain, &real_cnt, sc.images.data());
+        sc.views.resize(real_cnt, VK_NULL_HANDLE);
+        sc.framebuffers.resize(real_cnt, VK_NULL_HANDLE);
+        for (uint32_t i = 0; i < real_cnt; ++i) {
+            VkImageViewCreateInfo vci{};
+            vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vci.image = sc.images[i];
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = sc.format;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device, &vci, nullptr, &sc.views[i]) != VK_SUCCESS) return false;
+            VkFramebufferCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fci.renderPass = sc.render_pass;
+            fci.attachmentCount = 1;
+            fci.pAttachments = &sc.views[i];
+            fci.width = sc.extent.width;
+            fci.height = sc.extent.height;
+            fci.layers = 1;
+            if (vkCreateFramebuffer(device, &fci, nullptr, &sc.framebuffers[i]) != VK_SUCCESS) return false;
+        }
+        return true;
+    }
+
+    bool attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) {
+        if (!wsi_enabled || !swapchain_ext_enabled || !native_handle) return false;
+        detach_native_surface(pane_id);
+        PaneSwapchain sc;
+        sc.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(native_handle));
+        VkWin32SurfaceCreateInfoKHR wci{};
+        wci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+        wci.hinstance = GetModuleHandleW(nullptr);
+        wci.hwnd = sc.hwnd;
+        if (vkCreateWin32SurfaceKHR(instance, &wci, nullptr, &sc.surface) != VK_SUCCESS) return false;
+        VkBool32 supported = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(phys_device, queue_family, sc.surface, &supported);
+        if (!supported) {
+            vkDestroySurfaceKHR(instance, sc.surface, nullptr);
+            return false;
+        }
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (vkCreateSemaphore(device, &sci, nullptr, &sc.img_avail_sem) != VK_SUCCESS ||
+            vkCreateSemaphore(device, &sci, nullptr, &sc.render_done_sem) != VK_SUCCESS) {
+            if (sc.img_avail_sem) vkDestroySemaphore(device, sc.img_avail_sem, nullptr);
+            if (sc.render_done_sem) vkDestroySemaphore(device, sc.render_done_sem, nullptr);
+            vkDestroySurfaceKHR(instance, sc.surface, nullptr);
+            return false;
+        }
+        if (!recreate_swapchain(sc, w, h)) {
+            destroy_swapchain_views_and_fbs(sc);
+            if (sc.swapchain) vkDestroySwapchainKHR(device, sc.swapchain, nullptr);
+            if (sc.tonemap_pipe) vkDestroyPipeline(device, sc.tonemap_pipe, nullptr);
+            if (sc.render_pass) vkDestroyRenderPass(device, sc.render_pass, nullptr);
+            vkDestroySemaphore(device, sc.img_avail_sem, nullptr);
+            vkDestroySemaphore(device, sc.render_done_sem, nullptr);
+            vkDestroySurfaceKHR(instance, sc.surface, nullptr);
+            return false;
+        }
+        pane_swapchains[pane_id] = std::move(sc);
+        return true;
+    }
+
+    void detach_native_surface(int pane_id) {
+        auto it = pane_swapchains.find(pane_id);
+        if (it == pane_swapchains.end()) return;
+        vkDeviceWaitIdle(device);
+        auto& sc = it->second;
+        destroy_swapchain_views_and_fbs(sc);
+        if (sc.swapchain) vkDestroySwapchainKHR(device, sc.swapchain, nullptr);
+        if (sc.tonemap_pipe) vkDestroyPipeline(device, sc.tonemap_pipe, nullptr);
+        if (sc.render_pass) vkDestroyRenderPass(device, sc.render_pass, nullptr);
+        if (sc.img_avail_sem) vkDestroySemaphore(device, sc.img_avail_sem, nullptr);
+        if (sc.render_done_sem) vkDestroySemaphore(device, sc.render_done_sem, nullptr);
+        if (sc.surface) vkDestroySurfaceKHR(instance, sc.surface, nullptr);
+        pane_swapchains.erase(it);
+    }
+
+    bool has_native_surface(int pane_id) const {
+        return pane_swapchains.find(pane_id) != pane_swapchains.end();
+    }
+
+    RenderStats render_scene_to_surface(int pane_id, const Scene& scene,
+                                        std::optional<InstanceId> selected_instance,
+                                        const RenderGraphConfig& cfg) {
+        auto it = pane_swapchains.find(pane_id);
+        if (it == pane_swapchains.end()) {
+            return render_scene(scene, selected_instance, cfg);
+        }
+        return render_scene_impl(scene, selected_instance, cfg, &it->second);
+    }
+#else
+    bool attach_native_surface(int, uint64_t, uint32_t, uint32_t) { return false; }
+    void detach_native_surface(int) {}
+    bool has_native_surface(int) const { return false; }
+    RenderStats render_scene_to_surface(int, const Scene& scene,
+                                        std::optional<InstanceId> selected_instance,
+                                        const RenderGraphConfig& cfg) {
+        return render_scene(scene, selected_instance, cfg);
+    }
+#endif
+
     RenderStats render_scene(const Scene& scene,
                              std::optional<InstanceId> selected_instance,
                              const RenderGraphConfig& cfg) {
+        return render_scene_impl(scene, selected_instance, cfg, nullptr);
+    }
+
+    RenderStats render_scene_impl(const Scene& scene,
+                                  std::optional<InstanceId> /*selected_instance*/,
+                                  const RenderGraphConfig& cfg,
+                                  void* target_sc_ptr) {
         auto t0 = std::chrono::steady_clock::now();
 
         RenderStats stats{};
@@ -1299,14 +1660,23 @@ struct VulkanBackend::Impl {
         Mat4 vp_vk = scene.camera.view_proj_vk(aspect);
         Frustum frustum = Frustum::from_view_proj(scene.camera.view_proj(aspect));
 
-        // Key light
-        Vec3 light_dir = Vec3{-0.52f, -0.78f, -0.35f}.normalized();
-        std::array<float, 3> light_col = {1.0f, 0.98f, 0.94f};
-        float light_int = 3.2f;
+        // Key light driven by viewport lighting settings; zeroed if primary light is hidden
+        float az = to_radians(cfg.lighting.light_azimuth_deg);
+        float el = to_radians(std::clamp(cfg.lighting.light_elevation_deg, 5.0f, 89.0f));
+        Vec3 to_light{std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az)};
+        Vec3 light_dir = (-to_light).normalized();
+        std::array<float, 3> light_col = cfg.lighting.key_color;
+        float light_int = cfg.lighting.key_intensity;
+        bool has_light = false;
+        bool any_light_enabled = false;
         scene.lights.for_each([&](LightId, const SceneLight& l) {
-            light_col = l.color;
-            light_int = l.intensity;
+            has_light = true;
+            bool en = cfg.render_preview_mode ? l.render_enabled : scene.is_light_viewport_visible(l);
+            if (en) any_light_enabled = true;
         });
+        if (has_light && !any_light_enabled) {
+            light_int = 0.0f;
+        }
 
         FrameUniforms frame{};
         frame.view_proj = vp_vk.to_cols_array_2d();
@@ -1346,44 +1716,79 @@ struct VulkanBackend::Impl {
             to_lin(cfg.display.selection_color[2]),
             cfg.item_mode_active ? 1.0f : 0.0f,
         };
+        frame.lighting_params = {
+            cfg.lighting.ambient_strength,
+            cfg.lighting.specular_strength,
+            cfg.lighting.ao_strength,
+            1.0f,
+        };
         std::memcpy(frame_ubo.mapped, &frame, sizeof(FrameUniforms));
 
-        // Frustum culling & batching by (MeshId, MaterialId)
+        // Parallel frustum culling & batching by (MeshId, MaterialId)
         using BatchKey = std::pair<MeshId, MaterialId>;
-        std::map<BatchKey, std::vector<GpuInstance>> batches;
-
+        struct CullItem {
+            bool valid = false;
+            bool visible = false;
+            uint64_t tri_cnt = 0;
+            BatchKey key{};
+            GpuInstance gi{};
+        };
+        std::vector<std::pair<InstanceId, const SceneInstance*>> flat_scene;
+        flat_scene.reserve(scene.instances.size());
         scene.instances.for_each([&](InstanceId inst_id, const SceneInstance& inst) {
-            if (!inst.visible) return;
-            auto mit = gpu_meshes.find(inst.mesh);
-            if (mit == gpu_meshes.end()) return;
-            ++stats.total_instances;
-            uint64_t tri_cnt = mit->second.index_count / 3;
-            stats.triangles_total += tri_cnt;
+            bool vis = cfg.render_preview_mode ? scene.is_instance_render_visible(inst)
+                                               : scene.is_instance_viewport_visible(inst);
+            if (!vis) return;
+            flat_scene.emplace_back(inst_id, &inst);
+        });
+        std::vector<CullItem> cull_out(flat_scene.size());
+        ThreadPool::global().parallel_for(flat_scene.size(), 1024, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                InstanceId inst_id = flat_scene[i].first;
+                const SceneInstance& inst = *flat_scene[i].second;
+                auto mit = gpu_meshes.find(inst.mesh);
+                if (mit == gpu_meshes.end()) continue;
+                CullItem ci{};
+                ci.valid = true;
+                ci.tri_cnt = mit->second.index_count / 3;
 
-            Mat4 model = inst.transform.to_matrix();
-            if (cfg.frustum_culling) {
-                Aabb world_box = mit->second.cpu_cache.bounds.transform(model);
-                if (!frustum.intersects_aabb(world_box)) {
-                    ++stats.culled_instances;
-                    return;
+                Mat4 model = inst.transform.to_matrix();
+                if (cfg.frustum_culling) {
+                    Aabb world_box = mit->second.cpu_cache.bounds.transform(model);
+                    if (!frustum.intersects_aabb(world_box)) {
+                        ci.visible = false;
+                        cull_out[i] = ci;
+                        continue;
+                    }
                 }
+                ci.visible = true;
+                bool is_sel = (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
+                               cfg.selected_instances.end());
+                ci.gi.model = model.to_cols_array_2d();
+                ci.gi.meta = {
+                    is_sel ? 1.0f : 0.0f,
+                    cfg.show_falloff_heatmap ? 1.0f : 0.0f,
+                    0.0f,
+                    0.0f,
+                };
+                ci.key = {inst.mesh, inst.material};
+                cull_out[i] = ci;
+            }
+        });
+
+        std::map<BatchKey, std::vector<GpuInstance>> batches;
+        for (const auto& ci : cull_out) {
+            if (!ci.valid) continue;
+            ++stats.total_instances;
+            stats.triangles_total += ci.tri_cnt;
+            if (!ci.visible) {
+                ++stats.culled_instances;
+                continue;
             }
             ++stats.visible_instances;
-            stats.triangles += tri_cnt;
-
-            bool is_sel = (selected_instance && *selected_instance == inst_id) ||
-                          (std::find(cfg.selected_instances.begin(), cfg.selected_instances.end(), inst_id) !=
-                           cfg.selected_instances.end());
-            GpuInstance gi{};
-            gi.model = model.to_cols_array_2d();
-            gi.meta = {
-                is_sel ? 1.0f : 0.0f,
-                cfg.show_falloff_heatmap ? 1.0f : 0.0f,
-                0.0f,
-                0.0f,
-            };
-            batches[{inst.mesh, inst.material}].push_back(gi);
-        });
+            stats.triangles += ci.tri_cnt;
+            batches[ci.key].push_back(ci.gi);
+        }
 
         struct DrawBatch {
             MeshId mesh_id;
@@ -1416,6 +1821,32 @@ struct VulkanBackend::Impl {
             }
             std::memcpy(instance_buf.mapped, flat_instances.data(), needed);
         }
+
+#ifdef _WIN32
+        PaneSwapchain* target_sc = static_cast<PaneSwapchain*>(target_sc_ptr);
+        uint32_t swap_img_idx = 0;
+        if (target_sc && target_sc->swapchain) {
+            if (target_sc->extent.width != width || target_sc->extent.height != height) {
+                recreate_swapchain(*target_sc, width, height);
+            }
+            if (!target_sc->swapchain) {
+                target_sc = nullptr;
+            } else {
+                VkResult acq = vkAcquireNextImageKHR(
+                    device, target_sc->swapchain, UINT64_MAX, target_sc->img_avail_sem, VK_NULL_HANDLE, &swap_img_idx);
+                if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+                    recreate_swapchain(*target_sc, width, height);
+                    target_sc = nullptr;
+                } else if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+                    target_sc = nullptr;
+                }
+            }
+        } else {
+            target_sc = nullptr;
+        }
+#else
+        (void)target_sc_ptr;
+#endif
 
         vk_check(vkResetCommandBuffer(cmd_buf, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo cbbi{};
@@ -1526,6 +1957,68 @@ struct VulkanBackend::Impl {
         vkCmdEndRenderPass(cmd_buf);
 
         // --- Pass 2: HDR -> ACES Filmic Tonemap ---
+        TonemapParams tp{
+            cfg.hdr_tonemap ? 1.0f : 0.0f,
+            cfg.display.edge_antialiasing ? 1.0f : 0.0f,
+            1.0f / static_cast<float>(std::max(width, 1u)),
+            1.0f / static_cast<float>(std::max(height, 1u)),
+        };
+
+#ifdef _WIN32
+        if (target_sc) {
+            VkViewport svp{0.0f, 0.0f, static_cast<float>(target_sc->extent.width),
+                           static_cast<float>(target_sc->extent.height), 0.0f, 1.0f};
+            VkRect2D ssc{{0, 0}, target_sc->extent};
+            VkRenderPassBeginInfo rp2{};
+            rp2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rp2.renderPass = target_sc->render_pass;
+            rp2.framebuffer = target_sc->framebuffers[swap_img_idx];
+            rp2.renderArea = ssc;
+            vkCmdBeginRenderPass(cmd_buf, &rp2, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdSetViewport(cmd_buf, 0, 1, &svp);
+            vkCmdSetScissor(cmd_buf, 0, 1, &ssc);
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, target_sc->tonemap_pipe);
+            vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe_layout,
+                                    0, 1, &tonemap_ds, 0, nullptr);
+            vkCmdPushConstants(cmd_buf, tonemap_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(TonemapParams), &tp);
+            vkCmdDraw(cmd_buf, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cmd_buf);
+            vk_check(vkEndCommandBuffer(cmd_buf), "vkEndCommandBuffer(swap)");
+
+            auto t_prep = std::chrono::steady_clock::now();
+            stats.cpu_prep_ms = std::chrono::duration<float, std::milli>(t_prep - t0).count();
+
+            VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &target_sc->img_avail_sem;
+            si.pWaitDstStageMask = &wait_stage;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd_buf;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &target_sc->render_done_sem;
+            vk_check(vkQueueSubmit(queue, 1, &si, render_fence), "vkQueueSubmit(swap)");
+
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &target_sc->render_done_sem;
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &target_sc->swapchain;
+            pi.pImageIndices = &swap_img_idx;
+            VkResult pr = vkQueuePresentKHR(queue, &pi);
+            vk_check(vkWaitForFences(device, 1, &render_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(swap)");
+            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+                recreate_swapchain(*target_sc, width, height);
+            }
+            auto t_end = std::chrono::steady_clock::now();
+            stats.frame_time_ms = std::chrono::duration<float, std::milli>(t_end - t0).count();
+            return stats;
+        }
+#endif
+
         VkRenderPassBeginInfo rp2{};
         rp2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rp2.renderPass = tonemap_render_pass;
@@ -1537,12 +2030,6 @@ struct VulkanBackend::Impl {
         vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe);
         vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_pipe_layout,
                                 0, 1, &tonemap_ds, 0, nullptr);
-        TonemapParams tp{
-            cfg.hdr_tonemap ? 1.0f : 0.0f,
-            cfg.display.edge_antialiasing ? 1.0f : 0.0f,
-            1.0f / static_cast<float>(std::max(width, 1u)),
-            1.0f / static_cast<float>(std::max(height, 1u)),
-        };
         vkCmdPushConstants(cmd_buf, tonemap_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(TonemapParams), &tp);
         vkCmdDraw(cmd_buf, 3, 1, 0, 0);
@@ -1613,6 +2100,20 @@ RenderStats VulkanBackend::render_scene(const Scene& scene,
 }
 const uint8_t* VulkanBackend::readback_rgba() const {
     return static_cast<const uint8_t*>(impl_->readback_buf.mapped);
+}
+bool VulkanBackend::attach_native_surface(int pane_id, uint64_t native_handle, uint32_t w, uint32_t h) {
+    return impl_->attach_native_surface(pane_id, native_handle, w, h);
+}
+void VulkanBackend::detach_native_surface(int pane_id) {
+    impl_->detach_native_surface(pane_id);
+}
+bool VulkanBackend::has_native_surface(int pane_id) const {
+    return impl_->has_native_surface(pane_id);
+}
+RenderStats VulkanBackend::render_scene_to_surface(int pane_id, const Scene& scene,
+                                                   std::optional<InstanceId> selected_instance,
+                                                   const RenderGraphConfig& cfg) {
+    return impl_->render_scene_to_surface(pane_id, scene, selected_instance, cfg);
 }
 
 } // namespace matcad

@@ -5,6 +5,7 @@
 #include "matcad/modeling.hpp"
 #include "matcad/ops.hpp"
 #include "matcad/scene.hpp"
+#include "matcad/thread_pool.hpp"
 #include "matcad/viewport_renderer.hpp"
 
 #include <cassert>
@@ -317,6 +318,104 @@ int test_phase2_modeling_and_selection() {
     return 0;
 }
 
+int test_thread_pool_collections_and_lighting() {
+    // 1. ThreadPool parallel_for determinism across 10,000 items
+    constexpr size_t kN = 10000;
+    std::vector<int> vals(kN, 0);
+    ThreadPool::global().parallel_for(kN, 256, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            vals[i] = static_cast<int>(i * 3 + 7);
+        }
+    });
+    for (size_t i = 0; i < kN; ++i) {
+        REQUIRE(vals[i] == static_cast<int>(i * 3 + 7));
+    }
+
+    // 2. SceneCollection active/visible/render visibility flags
+    Scene scene = Scene::with_studio_showcase();
+    REQUIRE(!scene.collections.empty());
+    uint32_t c1 = scene.collections[0].id;
+    uint32_t c2 = scene.add_collection("Props");
+    auto keys = scene.instances.keys();
+    REQUIRE(!keys.empty());
+    SceneInstance& inst = scene.instances[keys[0]];
+    inst.collection_id = c2;
+    REQUIRE(scene.is_instance_viewport_visible(inst));
+    REQUIRE(scene.is_instance_render_visible(inst));
+
+    scene.find_collection(c2)->visible = false;
+    REQUIRE(!scene.is_instance_viewport_visible(inst));
+    REQUIRE(scene.is_instance_render_visible(inst));
+
+    scene.find_collection(c2)->visible = true;
+    scene.find_collection(c2)->render_enabled = false;
+    REQUIRE(scene.is_instance_viewport_visible(inst));
+    REQUIRE(!scene.is_instance_render_visible(inst));
+
+    scene.find_collection(c2)->render_enabled = true;
+    scene.find_collection(c2)->active = false;
+    REQUIRE(!scene.is_instance_viewport_visible(inst));
+    REQUIRE(!scene.is_instance_render_visible(inst));
+
+    // Light viewport visibility obeys owning collection
+    auto lkeys = scene.lights.keys();
+    REQUIRE(!lkeys.empty());
+    SceneLight& l = scene.lights[lkeys[0]];
+    l.collection_id = c1;
+    REQUIRE(scene.is_light_viewport_visible(l));
+    l.visible = false;
+    REQUIRE(!scene.is_light_viewport_visible(l));
+    l.visible = true;
+    scene.find_collection(c1)->visible = false;
+    REQUIRE(!scene.is_light_viewport_visible(l));
+
+    // 3. OrbitCamera adaptive near plane scales up when zoomed far out
+    OrbitCamera cam_near;
+    cam_near.distance = 2.0f;
+    OrbitCamera cam_far;
+    cam_far.distance = 120.0f;
+    Mat4 p_near = cam_near.projection_matrix(16.0f / 9.0f);
+    Mat4 p_far = cam_far.projection_matrix(16.0f / 9.0f);
+    REQUIRE(p_far.cols[3].z < p_near.cols[3].z); // larger effective near plane => more negative tz in perspective_rh_zo
+
+    // 4. ViewportLightingSettings balanced defaults
+    ViewportLightingSettings ls{};
+    REQUIRE(ls.key_intensity > 0.5f && ls.key_intensity < 3.0f);
+    REQUIRE(ls.specular_strength > 0.0f && ls.specular_strength < 0.8f);
+    return 0;
+}
+
+int test_item_delete_undo_redo() {
+    Scene scene = Scene::with_studio_showcase();
+    auto initial_keys = scene.instances.keys();
+    REQUIRE(initial_keys.size() >= 2);
+    InstanceId target_id = initial_keys[0];
+    SceneInstance snapshot = scene.instances[target_id];
+    size_t initial_count = scene.instances.size();
+
+    UndoStack stack;
+    InstanceDeleteDelta del;
+    del.entries.push_back(DeletedInstanceEntry{target_id, snapshot});
+    REQUIRE(del.apply(scene));
+    REQUIRE(scene.instances.size() == initial_count - 1);
+    REQUIRE(!scene.instances.contains(target_id));
+    stack.push_instance_delete(std::move(del));
+
+    REQUIRE(stack.undo_scene(scene, std::nullopt));
+    REQUIRE(scene.instances.size() == initial_count);
+    REQUIRE(scene.instances.contains(target_id));
+    REQUIRE(scene.instances[target_id].name == snapshot.name);
+
+    REQUIRE(stack.redo_scene(scene, std::nullopt));
+    REQUIRE(scene.instances.size() == initial_count - 1);
+    REQUIRE(!scene.instances.contains(target_id));
+
+    REQUIRE(stack.undo_scene(scene, std::nullopt));
+    REQUIRE(scene.instances.size() == initial_count);
+    REQUIRE(scene.instances.contains(target_id));
+    return 0;
+}
+
 int main() {
     if (test_math() != 0) return 1;
     std::cout << "[PASS] math\n";
@@ -326,6 +425,10 @@ int main() {
     std::cout << "[PASS] bvh + ops + undo\n";
     if (test_phase2_modeling_and_selection() != 0) return 1;
     std::cout << "[PASS] phase2_modeling + selection + catmull_clark\n";
+    if (test_thread_pool_collections_and_lighting() != 0) return 1;
+    std::cout << "[PASS] thread_pool + collections + lighting + adaptive_near\n";
+    if (test_item_delete_undo_redo() != 0) return 1;
+    std::cout << "[PASS] item_delete + slotmap_restore + undo_redo\n";
     if (test_io_and_async() != 0) return 1;
     std::cout << "[PASS] io (OBJ/STL/GLB/async)\n";
     if (test_gpu_backend(GraphicsBackend::Vulkan, "Vulkan") != 0) return 1;

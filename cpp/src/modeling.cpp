@@ -1,4 +1,5 @@
 #include "matcad/modeling.hpp"
+#include "matcad/thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1992,11 +1993,19 @@ ModelingResult op_deform_push(
     ExtractedMesh em = extract_mesh(mesh);
     auto vn = compute_vertex_normals(em.positions, em.faces);
     auto sv = selected_vert_indices(mesh, em, sel);
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(em.positions[idx]);
+            next_pos[idx] = em.positions[idx] + vn[idx] * (distance * w);
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(em.positions[idx]);
-        out.set_vertex_position(vid, em.positions[idx] + vn[idx] * (distance * w));
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Push (" + std::to_string(distance) + "m)"};
 }
@@ -2015,10 +2024,13 @@ ModelingResult op_deform_smooth(
             nbs[b].push_back(a);
         }
     }
-    for (auto& list : nbs) {
-        std::sort(list.begin(), list.end());
-        list.erase(std::unique(list.begin(), list.end()), list.end());
-    }
+    ThreadPool::global().parallel_for(n, 1024, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            auto& list = nbs[i];
+            std::sort(list.begin(), list.end());
+            list.erase(std::unique(list.begin(), list.end()), list.end());
+        }
+    });
 
     // Taubin lambda / mu volume-preserving Laplacian smoothing
     float lam = std::clamp(strength, 0.05f, 0.7f);
@@ -2027,14 +2039,16 @@ ModelingResult op_deform_smooth(
     std::vector<Vec3> next = cur;
 
     auto step = [&](float k) {
-        for (size_t i = 0; i < n; ++i) {
-            if (!sv.count(i) || nbs[i].empty()) { next[i] = cur[i]; continue; }
-            Vec3 avg = Vec3::zero();
-            for (size_t nb : nbs[i]) avg += cur[nb];
-            avg = avg / static_cast<float>(nbs[i].size());
-            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(em.positions[i]);
-            next[i] = cur[i] + (avg - cur[i]) * (k * w);
-        }
+        ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                if (!sv.count(i) || nbs[i].empty()) { next[i] = cur[i]; continue; }
+                Vec3 avg = Vec3::zero();
+                for (size_t nb : nbs[i]) avg += cur[nb];
+                avg = avg / static_cast<float>(nbs[i].size());
+                float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(em.positions[i]);
+                next[i] = cur[i] + (avg - cur[i]) * (k * w);
+            }
+        });
         cur.swap(next);
     };
 
@@ -2063,18 +2077,27 @@ ModelingResult op_deform_bend(
     if (std::abs(rad) < 1.0e-4f) return {false, mesh, "Zero bend angle"};
     float R = span / rad;
 
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    Vec3 bcenter = b.center();
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            Vec3 p = em.positions[idx];
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
+            float t = (p[ax] - b.min[ax]) / span;
+            float theta = rad * t;
+            float r_local = R - (p[bend_ax] - bcenter[bend_ax]);
+            Vec3 q = p;
+            q[ax] = b.min[ax] + std::sin(theta) * r_local;
+            q[bend_ax] = bcenter[bend_ax] + (R - std::cos(theta) * r_local);
+            next_pos[idx] = p * (1.0f - w) + q * w;
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        Vec3 p = em.positions[idx];
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
-        float t = (p[ax] - b.min[ax]) / span;
-        float theta = rad * t;
-        float r_local = R - (p[bend_ax] - b.center()[bend_ax]);
-        Vec3 q = p;
-        q[ax] = b.min[ax] + std::sin(theta) * r_local;
-        q[bend_ax] = b.center()[bend_ax] + (R - std::cos(theta) * r_local);
-        out.set_vertex_position(vid, p * (1.0f - w) + q * w);
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Bend (" + std::to_string(angle_deg) + " deg)"};
 }
@@ -2090,15 +2113,23 @@ ModelingResult op_deform_twist(
     Vec3 center = b.center();
     float rad = to_radians(angle_deg);
 
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            Vec3 p = em.positions[idx];
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
+            float t = ((p[ax] - b.min[ax]) / span) - 0.5f;
+            Quat q = Quat::from_axis_angle(rot_axis, rad * t * w);
+            Vec3 rel = p - center;
+            next_pos[idx] = center + q.rotate_vec3(rel);
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        Vec3 p = em.positions[idx];
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
-        float t = ((p[ax] - b.min[ax]) / span) - 0.5f;
-        Quat q = Quat::from_axis_angle(rot_axis, rad * t * w);
-        Vec3 rel = p - center;
-        out.set_vertex_position(vid, center + q.rotate_vec3(rel));
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Twist (" + std::to_string(angle_deg) + " deg)"};
 }
@@ -2112,18 +2143,26 @@ ModelingResult op_deform_taper(
     float span = std::max(b.size()[ax], 0.05f);
     Vec3 center = b.center();
 
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            Vec3 p = em.positions[idx];
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
+            float t = (p[ax] - b.min[ax]) / span;
+            float sc = std::max(1.0f + factor * t * w, 0.05f);
+            Vec3 q = p;
+            for (int k = 0; k < 3; ++k) {
+                if (k != ax) q[k] = center[k] + (p[k] - center[k]) * sc;
+            }
+            next_pos[idx] = q;
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        Vec3 p = em.positions[idx];
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
-        float t = (p[ax] - b.min[ax]) / span;
-        float sc = std::max(1.0f + factor * t * w, 0.05f);
-        Vec3 q = p;
-        for (int k = 0; k < 3; ++k) {
-            if (k != ax) q[k] = center[k] + (p[k] - center[k]) * sc;
-        }
-        out.set_vertex_position(vid, q);
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Taper"};
 }
@@ -2136,15 +2175,23 @@ ModelingResult op_deform_vortex(
     float rad = to_radians(angle_deg);
     float R = std::max(radius, 0.05f);
 
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            Vec3 p = em.positions[idx];
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
+            float d = p.distance(center);
+            float sw = std::clamp(1.0f - d / R, 0.0f, 1.0f);
+            Quat q = Quat::from_axis_angle(Vec3::unit_y(), rad * sw * sw * w);
+            next_pos[idx] = center + q.rotate_vec3(p - center);
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        Vec3 p = em.positions[idx];
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
-        float d = p.distance(center);
-        float sw = std::clamp(1.0f - d / R, 0.0f, 1.0f);
-        Quat q = Quat::from_axis_angle(Vec3::unit_y(), rad * sw * sw * w);
-        out.set_vertex_position(vid, center + q.rotate_vec3(p - center));
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Vortex"};
 }
@@ -2153,12 +2200,20 @@ ModelingResult op_deform_magnet(
     const HalfEdgeMesh& mesh, const MeshSelection& sel, const ToolPipe& pipe, const Vec3& offset) {
     ExtractedMesh em = extract_mesh(mesh);
     auto sv = selected_vert_indices(mesh, em, sel);
+    size_t n = em.positions.size();
+    std::vector<Vec3> next_pos = em.positions;
+    ThreadPool::global().parallel_for(n, 2048, [&](size_t begin, size_t end) {
+        for (size_t idx = begin; idx < end; ++idx) {
+            if (!sv.count(idx)) continue;
+            Vec3 p = em.positions[idx];
+            float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
+            next_pos[idx] = p + offset * w;
+        }
+    });
     HalfEdgeMesh out = mesh;
     for (const auto& [vid, idx] : em.v_to_idx) {
         if (!sv.count(idx)) continue;
-        Vec3 p = em.positions[idx];
-        float w = (pipe.falloff.kind == FalloffKind::None) ? 1.0f : pipe.falloff.weight(p);
-        out.set_vertex_position(vid, p + offset * w);
+        out.set_vertex_position(vid, next_pos[idx]);
     }
     return {true, std::move(out), "Deform Magnet"};
 }
@@ -2187,11 +2242,13 @@ ModelingResult op_subdivide_catmull_clark(const HalfEdgeMesh& mesh, uint32_t lev
         size_t n_verts = pos.size();
         size_t n_faces = faces.size();
 
-        // 1. Face points = centroid of each face
+        // 1. Face points = centroid of each face (parallel)
         std::vector<Vec3> face_pts(n_faces);
-        for (size_t fi = 0; fi < n_faces; ++fi) {
-            face_pts[fi] = poly_centroid(pos, faces[fi]);
-        }
+        ThreadPool::global().parallel_for(n_faces, 1024, [&](size_t begin, size_t end) {
+            for (size_t fi = begin; fi < end; ++fi) {
+                face_pts[fi] = poly_centroid(pos, faces[fi]);
+            }
+        });
 
         // 2. Build edge -> incident faces and vertex -> incident faces/edges
         std::unordered_map<uint64_t, std::vector<size_t>> e_faces;
@@ -2206,92 +2263,113 @@ ModelingResult op_subdivide_catmull_clark(const HalfEdgeMesh& mesh, uint32_t lev
                 v_faces[a].push_back(fi);
             }
         }
-        for (const auto& [k, _] : e_faces) {
+        std::vector<std::pair<uint64_t, const std::vector<size_t>*>> edge_entries;
+        edge_entries.reserve(e_faces.size());
+        for (const auto& [k, flist] : e_faces) {
             size_t a = static_cast<size_t>(k >> 32);
             size_t b = static_cast<size_t>(k & 0xffffffffu);
             v_edges[a].push_back(k);
             v_edges[b].push_back(k);
+            edge_entries.emplace_back(k, &flist);
         }
 
         // 3. Allocate new positions: [0..n_verts-1] updated verts, [n_verts..n_verts+n_faces-1] face pts, then edge pts
-        std::vector<Vec3> next_pos(n_verts + n_faces);
+        size_t n_edges = edge_entries.size();
+        size_t edge_base = n_verts + n_faces;
+        std::vector<Vec3> next_pos(edge_base + n_edges);
         for (size_t fi = 0; fi < n_faces; ++fi) next_pos[n_verts + fi] = face_pts[fi];
+
+        // Parallel edge-point evaluation into pre-allocated slots
+        ThreadPool::global().parallel_for(n_edges, 1024, [&](size_t begin, size_t end) {
+            for (size_t ei = begin; ei < end; ++ei) {
+                uint64_t k = edge_entries[ei].first;
+                const auto& flist = *edge_entries[ei].second;
+                size_t a = static_cast<size_t>(k >> 32);
+                size_t b = static_cast<size_t>(k & 0xffffffffu);
+                Vec3 mid = (pos[a] + pos[b]) * 0.5f;
+                auto cit = creases.find(k);
+                float cr = (cit != creases.end()) ? cit->second : 0.0f;
+                Vec3 ep = mid;
+                if (!faceted && flist.size() == 2) {
+                    Vec3 smooth_ep = (pos[a] + pos[b] + face_pts[flist[0]] + face_pts[flist[1]]) * 0.25f;
+                    ep = smooth_ep * (1.0f - cr) + mid * cr;
+                }
+                next_pos[edge_base + ei] = ep;
+            }
+        });
 
         std::unordered_map<uint64_t, size_t> edge_pt_idx;
         std::unordered_map<uint64_t, float> next_creases;
-        edge_pt_idx.reserve(e_faces.size());
-
-        for (const auto& [k, flist] : e_faces) {
-            size_t a = static_cast<size_t>(k >> 32);
-            size_t b = static_cast<size_t>(k & 0xffffffffu);
-            Vec3 mid = (pos[a] + pos[b]) * 0.5f;
-            float cr = creases.count(k) ? creases[k] : 0.0f;
-            Vec3 ep = mid;
-            if (!faceted && flist.size() == 2) {
-                Vec3 smooth_ep = (pos[a] + pos[b] + face_pts[flist[0]] + face_pts[flist[1]]) * 0.25f;
-                ep = smooth_ep * (1.0f - cr) + mid * cr;
-            }
-            size_t eid = next_pos.size();
-            next_pos.push_back(ep);
+        edge_pt_idx.reserve(n_edges);
+        for (size_t ei = 0; ei < n_edges; ++ei) {
+            uint64_t k = edge_entries[ei].first;
+            size_t eid = edge_base + ei;
             edge_pt_idx[k] = eid;
-            if (cr > 0.01f) {
-                float dec = std::max(cr - 0.25f, 0.0f);
+            auto cit = creases.find(k);
+            if (cit != creases.end() && cit->second > 0.01f) {
+                float dec = std::max(cit->second - 0.25f, 0.0f);
                 if (dec > 0.01f) {
+                    size_t a = static_cast<size_t>(k >> 32);
+                    size_t b = static_cast<size_t>(k & 0xffffffffu);
                     next_creases[edge_key(a, eid)] = dec;
                     next_creases[edge_key(eid, b)] = dec;
                 }
             }
         }
 
-        // 4. Update original vertex positions using Pixar Catmull-Clark + boundary/crease rules
-        for (size_t vi = 0; vi < n_verts; ++vi) {
-            if (faceted) {
-                next_pos[vi] = pos[vi];
-                continue;
-            }
-            // Count sharp/boundary edges incident to vi
-            std::vector<size_t> sharp_nbs;
-            float max_cr = 0.0f;
-            for (uint64_t k : v_edges[vi]) {
-                size_t a = static_cast<size_t>(k >> 32);
-                size_t b = static_cast<size_t>(k & 0xffffffffu);
-                size_t nb = (a == vi) ? b : a;
-                bool is_boundary = e_faces[k].size() < 2;
-                float cr = creases.count(k) ? creases[k] : 0.0f;
-                if (is_boundary || cr > 0.01f) {
-                    sharp_nbs.push_back(nb);
-                    max_cr = std::max(max_cr, is_boundary ? 1.0f : cr);
+        // 4. Update original vertex positions using Pixar Catmull-Clark + boundary/crease rules (parallel)
+        ThreadPool::global().parallel_for(n_verts, 1024, [&](size_t begin, size_t end) {
+            for (size_t vi = begin; vi < end; ++vi) {
+                if (faceted) {
+                    next_pos[vi] = pos[vi];
+                    continue;
                 }
-            }
-            if (sharp_nbs.size() >= 3 && max_cr >= 0.99f) {
-                next_pos[vi] = pos[vi]; // Corner rule
-                continue;
-            }
-
-            // Smooth Catmull-Clark position
-            float n = static_cast<float>(v_faces[vi].size());
-            Vec3 smooth_v = pos[vi];
-            if (n >= 1.0f && !v_edges[vi].empty()) {
-                Vec3 F = Vec3::zero();
-                for (size_t fi : v_faces[vi]) F += face_pts[fi];
-                F = F / n;
-                Vec3 R = Vec3::zero();
+                // Count sharp/boundary edges incident to vi
+                std::vector<size_t> sharp_nbs;
+                float max_cr = 0.0f;
                 for (uint64_t k : v_edges[vi]) {
                     size_t a = static_cast<size_t>(k >> 32);
                     size_t b = static_cast<size_t>(k & 0xffffffffu);
-                    R += (pos[a] + pos[b]) * 0.5f;
+                    size_t nb = (a == vi) ? b : a;
+                    auto efit = e_faces.find(k);
+                    bool is_boundary = (efit == e_faces.end()) || (efit->second.size() < 2);
+                    auto cit = creases.find(k);
+                    float cr = (cit != creases.end()) ? cit->second : 0.0f;
+                    if (is_boundary || cr > 0.01f) {
+                        sharp_nbs.push_back(nb);
+                        max_cr = std::max(max_cr, is_boundary ? 1.0f : cr);
+                    }
                 }
-                R = R / static_cast<float>(v_edges[vi].size());
-                smooth_v = (F + R * 2.0f + pos[vi] * (n - 3.0f)) / n;
-            }
+                if (sharp_nbs.size() >= 3 && max_cr >= 0.99f) {
+                    next_pos[vi] = pos[vi]; // Corner rule
+                    continue;
+                }
 
-            if (sharp_nbs.size() == 2) {
-                Vec3 crease_v = pos[vi] * 0.75f + (pos[sharp_nbs[0]] + pos[sharp_nbs[1]]) * 0.125f;
-                next_pos[vi] = smooth_v * (1.0f - max_cr) + crease_v * max_cr;
-            } else {
-                next_pos[vi] = smooth_v;
+                // Smooth Catmull-Clark position
+                float n = static_cast<float>(v_faces[vi].size());
+                Vec3 smooth_v = pos[vi];
+                if (n >= 1.0f && !v_edges[vi].empty()) {
+                    Vec3 F = Vec3::zero();
+                    for (size_t fi : v_faces[vi]) F += face_pts[fi];
+                    F = F / n;
+                    Vec3 R = Vec3::zero();
+                    for (uint64_t k : v_edges[vi]) {
+                        size_t a = static_cast<size_t>(k >> 32);
+                        size_t b = static_cast<size_t>(k & 0xffffffffu);
+                        R += (pos[a] + pos[b]) * 0.5f;
+                    }
+                    R = R / static_cast<float>(v_edges[vi].size());
+                    smooth_v = (F + R * 2.0f + pos[vi] * (n - 3.0f)) / n;
+                }
+
+                if (sharp_nbs.size() == 2) {
+                    Vec3 crease_v = pos[vi] * 0.75f + (pos[sharp_nbs[0]] + pos[sharp_nbs[1]]) * 0.125f;
+                    next_pos[vi] = smooth_v * (1.0f - max_cr) + crease_v * max_cr;
+                } else {
+                    next_pos[vi] = smooth_v;
+                }
             }
-        }
+        });
 
         // 5. Emit subdivided quads (every n-gon produces n quads!)
         std::vector<std::vector<size_t>> next_faces;
